@@ -23,12 +23,26 @@
 **GPL 遵守メモ**: 将来 Public 化・配布する場合、やねうら王を含む派生物は GPL-3.0 で配布し、
 ソース提供義務を満たす(改変点・ビルド手順を明示。現状 改変なし)。
 
+- **実験でだけ作った改変ビルド (2026-11)**: 探索の定数を USI の設定項目に出したビルド (Task 235 からの探索の調整の実験) と, 後ろの層を進行度で分けるビルド (Task 269) を, やねうら王のソースを書き換えて作った。どちらも採用しておらず, 対局・大会に使うビルドは無改変のまま。改変の差分とソースを書き換える道具は, この公開版には入れていない (報告 `reports/task235_depth_transfer.md`, `reports/task269_progress_buckets.md` は結果だけを載せる)。
+
 - **大会のビルド (2026-10-24 〜)**: 同じやねうら王のソース (無改変) を `make pgo COMPILER=g++ YANEURAOU_EDITION=YANEURAOU_ENGINE_NNUE TARGET_CPU=AVXVNNI` で作ったもの (`engines/yaneuraou_fast/YaneuraOu-avxvnni-pgo`, sha256 `38f89c23…`, Task 178)。AVX-VNNI と PGO はどちらもやねうら王の Makefile に元からある選択肢。読みは AVX2 版と同じ (bench・静的評価・対局 100 局で一致), 28 スレッドで NPS +8.1%。
 
 ## 2. 評価関数(nn.bin)
 
 ### 2.1 採用中の評価関数 (2026-10-24 〜) = 水匠5 の公開データで学習した生徒 + binbo の自己対局での絞り
-- **採用中の eval(2026-10-25 〜, 作者承認)= `task188_S2_MR`**(`eval_dirs/task188_S2_MR/nn.bin` sha256 `6f0fffd7f7e974200b6cbe40fa369ec261d6b1d501dea80a0c3ccaa0f16d7e6e`)。土台の生徒を, 公開データ nodchip/shogi_suisho5_depth9 (MIT) の学習用 `shuffled.bin` の先頭 127,900,000 局面 (下の 1. の 2 倍, 前半は同じ局面) でゼロから 12 周 (Task 188, 2 つのキャッシュを載せ替える学習器), 仕上げは下の S_MR と同じ。S_MR に +24.4 [+10.5, +38.3], 確認の組で物差し 2 本 +20.0 / micro +33.8。
+- **採用中の eval(2026-11-11 〜, 作者承認)= `task260_fin_c64x2-lrdecay`**(`eval_dirs/task260_fin_c64x2-lrdecay/nn.bin` sha256 の先頭 `9f244c09…`)。形は HalfKP 512x2-8-96。やねうら王のソースは無改変のまま, `YANEURAOU_EDITION=YANEURAOU_ENGINE_NNUE_halfkp_512x2_8_96` でビルドして読む (`reports/task198_wide_prep.md`)。
+  - 土台 (Task 260): 公開データ nodchip/shogi_suisho5_depth9 (MIT) の学習用 `shuffled.bin` のチャンク 0〜31 と 33〜64 の 40.9 億局面で, 自作の学習器でゼロから 2 周 (学習率を最後に向けて下げる)。
+  - 仕上げ: 下の F204 と同じ作り方 (自己対局と公開データの検証用 724 万局面を混ぜて 2 周 lr 1e-5)。新たな外部要素はない。
+  - 強さ: 前の採用に +24.9 [+13.0, +36.4], 一度も指していない組で +18.5 [−9.2, +46.5] (`reports/task260_time2x.md`)。
+- 11/7〜11/11 の採用 eval = `task247_fin_c0-31-lrdecay`, 11/2〜11/7 = `task219_F512` (どちらも 512x2-8-96, 同じ公開データと自己対局だけで作った。作り方と数字は `docs/MODELS.md`, `reports/task247_factorial.md`, `reports/task219_wide.md`)。
+- 10/28〜11/2 の採用 eval = `task205_F204`(`eval_dirs/task205_F204/nn.bin` sha256 `62377ade538ebd08f18954d0767347a56c4c6422e5f143f5af95c49eb48d6ad0`)。形は同じ HalfKP 256x2-32-32。
+  - 土台は下の D16_new と同じ `task200_D16w_lazy`。仕上げも同じ作り方 (2 周 lr 1e-5) で, 自己対局だけを Task 204 の D16_new どうしの対局 (やねうら王 depth 9, 詰みまで) から固定の乱数で選んだ 977 万局面に替えた。公開データの検証用 724 万局面 (MIT) を混ぜるのも同じ。新たな外部要素はない。
+  - 強さ: D16_new に +22.5 [+8.1, +36.9] (Task 203b の物差し), 確認の組で物差し 2 本 +10.7 / micro +13.7 (`reports/task205_gen_swap.md`)。
+- 10/27〜10/28 の採用 eval = `task202_D16_new`(`eval_dirs/task202_D16_new/nn.bin` sha256 `a45225d1807ffa4d84bd5349e90a554e1a8057805d89de32b81892a68a471a4f`)。形は同じ HalfKP 256x2-32-32。
+  - 土台 `task200_D16w_lazy` (Task 200): 公開データ nodchip/shogi_suisho5_depth9 (MIT) の学習用 `shuffled.bin` の先頭 1,023,200,000 局面 (7z の 1 本目 sha256 `c7dd5b39…` から 6,395 万局面ずつ 16 チャンクに切った PSV, Task 192。先頭 2 チャンクは下の 1. と S2_MR と同じ局面) で, 自作の学習器でゼロから 2 周 (lr 6e-5 一定, 勝率空間 λ=1, lazy Adam, Factorizer, 鏡像, QAT)。
+  - 仕上げ (Task 202): 土台の重みから, binbo の自己対局 (Task 196: 前の採用 eval `task188_S2_MR` どうしの 15 万局, やねうら王 depth 9, 詰みまで) の 977 万局面 (目標は depth 9 の評価値 7 割 + 勝敗 3 割) と, 公開データの検証用 724 万局面 (MIT) を混ぜて 2 周 lr 1e-5。新たな外部要素はない。
+  - 強さ: 前の採用 eval S2_MR に +108.8 [+93.8, +123.8] (Task 186 の物差し), 確認の組で物差し 2 本 +80.0 / micro +111.1。floodgate 16 局 14 勝 2 敗 (`reports/task202_floodgate.md`)。
+- 10/25〜10/27 の採用 eval = `task188_S2_MR`(`eval_dirs/task188_S2_MR/nn.bin` sha256 `6f0fffd7f7e974200b6cbe40fa369ec261d6b1d501dea80a0c3ccaa0f16d7e6e`)。土台の生徒を, 公開データ nodchip/shogi_suisho5_depth9 (MIT) の学習用 `shuffled.bin` の先頭 127,900,000 局面 (下の 1. の 2 倍, 前半は同じ局面) でゼロから 12 周 (Task 188, 2 つのキャッシュを載せ替える学習器), 仕上げは下の S_MR と同じ。S_MR に +24.4 [+10.5, +38.3], 確認の組で物差し 2 本 +20.0 / micro +33.8。
 - 10/24 午後〜10/25 の採用 eval = `task184_S_MR`(`eval_dirs/task184_S_MR/nn.bin` sha256 `059368143f05ef4deca064e83121574c97b00d4a82fe9e36f0dc98b6f5402326`)。下の 1. の生徒から, 2. の自己対局 (1 周目 task142 どうし 1,028 万 + 2 周目 task154 どうし 983 万, 目標は binbo の depth 9 の評価値 7 割 + 勝敗 3 割) と, nodchip/shogi_suisho5_depth9 のうち配布元が検証用に分けた 724 万局面 (MIT) を混ぜて 2 周 lr 1e-5 (Task 184)。S_R2 に +19.7 [+2.6, +36.9], 確認の組で物差し 2 本 +28.0 / micro +3.6。
 - 同じ日の午前の採用 eval = `task166_S_R2`(`eval_dirs/task166_S_R2/nn.bin` sha256 `ed39dd6626bfbbf7a03de4c74525e2aaf4427ab359f583f0165ea773a9b1abe3`)。
   形は今までと同じ HalfKP 256x2-32-32 (やねうら王の NNUE), 学習・書き出しは自作の `trainer/` (書き出しの 0cp 一致 GREEN)。決定 `docs/decision_2026-10-24_student_base.md`。
@@ -50,6 +64,14 @@
   - 教師の系譜は `task104_student_search` と同一(ラベルも同じファイル)。違いは学習局面の選別だけで、除外の判定には局面そのもの(王手か)と hcpe に入っている技巧2 の最善手(駒取りか)を使った。新たな外部要素はない。
   - 教師の系譜: 局面 = 技巧2 で自己生成した hcpe(§5)。評価ラベル = **WS-T**(自作の Transformer 方策・価値網。技巧2 蒸留データ `m4_data` で事前学習、Task 087)+ Gumbel MCTS S=8 の root value(Task 099–104)。**dlshogi 由来の重み・ラベルは含まない**(rescore 出力のファイル名 `*_dlshogi_evals.npy` は Task 054 由来の形式名で、中身は WS-T の値)。
   - ラベル生成に使ったライブラリ: Pgx(Apache-2.0、将棋 env)、mctx(Apache-2.0、Gumbel MCTS)、JAX / dm-haiku(Apache-2.0)。いずれも事前の教師生成にだけ使い、対局には使わない。Pgx 同梱の学習済み重みは使っていない。
+
+### 2.1.2 比べるためだけに使った公開の学習器 (採用 eval の学習には使っていない)
+| 名称 | 取得元 | ライセンス | 使い方 |
+|---|---|---|---|
+| **tatara** | https://github.com/SH11235/tatara (commit `89bdd27`, 2026-11-08 に取得) | **MIT** | 改変せずにビルドして, 学習の速さを測り (Task 263), 同じデータで学習した土台を binbo の学習器の土台と比べた (Task 265, 266)。`trainer/tatara_to_binbo.py` は tatara の保存形式 (公開のソースで読んだ配置) から binbo の重みへ写す変換器で, tatara のコードは含まない。`experiments/tatara/t264_check_convert.py` は tatara の検証の損失の式を書き直して, 変換の照合に使う |
+| **BulletOu** | https://github.com/yaneurao/BulletOu | **MIT** | 改変せずにビルドして, 同じデータで binbo の学習器と比べた (Task 206) |
+
+どちらもこのリポジトリには同梱しない。どちらで学習した評価関数も採用していない (binbo の学習器の土台に負けた)。
 
 ### 2.2 動作確認用 smoke eval(**大会では封印**)
 | 項目 | 内容 |
