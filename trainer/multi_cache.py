@@ -7,6 +7,7 @@ Paths in a manifest are absolute, or relative to its parent directory.
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 from pathlib import Path
 import warnings
@@ -29,8 +30,12 @@ def file_stamp(path):
     stat = path.stat()
     digest = hashlib.sha256()
     with path.open('rb') as stream:
+        offset = 0
         for chunk in iter(lambda: stream.read(8 << 20), b''):
             digest.update(chunk)
+            if hasattr(os, 'posix_fadvise'):   # hashing 80 GB of chunks must not push the desktop into swap
+                os.posix_fadvise(stream.fileno(), offset, len(chunk), os.POSIX_FADV_DONTNEED)
+            offset += len(chunk)
     return dict(path=str(path), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
                 sha256=digest.hexdigest())
 

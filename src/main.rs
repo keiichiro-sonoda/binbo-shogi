@@ -1,4 +1,5 @@
 mod eval;
+mod psv;
 mod search;
 mod sprt;
 mod teacher;
@@ -36,6 +37,7 @@ fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
 
     let result = match args.as_slice() {
+        [command, rest @ ..] if command == "psv-compact" => psv::run(rest),
         [] => run_usi().map_err(|err| err.to_string()),
         [command] if command == "usi" => run_usi().map_err(|err| err.to_string()),
         [command] if command == "verify" => {
@@ -2151,6 +2153,7 @@ fn run_yane_vs_yane(args: &[String]) -> Result<(), String> {
         max_plies,
         &sprt_cfg,
         &format!("summary_movetime_ms={movetime_ms}"),
+        false,
     )
 }
 
@@ -2168,6 +2171,7 @@ fn run_yane_pair_series(
     max_plies: usize,
     sprt_cfg: &SprtConfig,
     summary_label: &str,
+    fresh_each_game: bool,
 ) -> Result<(), String> {
     let (llr_lower, llr_upper) = bounds(sprt_cfg);
     let started = Instant::now();
@@ -2183,11 +2187,12 @@ fn run_yane_pair_series(
     let mut verdict = SprtVerdict::Continue;
     let mut played = 0_u64;
     for game in 0..max_games {
-        if let Err(err) = engine_a.new_game() {
+        let fresh = |e: &mut UsiEngine| if fresh_each_game { e.new_game_fresh() } else { e.new_game() };
+        if let Err(err) = fresh(engine_a) {
             engine_a.restart().map_err(|e| format!("YaneuraOu A restart failed: {e}"))?;
             let _ = err;
         }
-        if let Err(err) = engine_b.new_game() {
+        if let Err(err) = fresh(engine_b) {
             engine_b.restart().map_err(|e| format!("YaneuraOu B restart failed: {e}"))?;
             let _ = err;
         }
@@ -2279,7 +2284,7 @@ fn run_yane_pair_series(
 /// (e.g. `FV_SCALE`) and search limit -- a fixed node budget (`go nodes N`, independent of
 /// CPU load) or a byoyomi in ms. Output is the same 21-column TSV + summary as `yane-vs-yane`.
 fn run_yane_vs_yane_ex(args: &[String]) -> Result<(), String> {
-    let usage = "usage: yane-vs-yane-ex --a-eval <dir> --b-eval <dir> [--a-bin|--b-bin <yane_bin>] [--a-opt|--b-opt Name=Value]... [--a-nodes|--b-nodes N | --a-movetime|--b-movetime MS] [--seed S] [--games N] [--opening-plies 6] [--max-plies 320]";
+    let usage = "usage: yane-vs-yane-ex --a-eval <dir> --b-eval <dir> [--a-bin|--b-bin <yane_bin>] [--a-opt|--b-opt Name=Value]... [--a-nodes|--b-nodes N | --a-movetime|--b-movetime MS] [--seed S] [--games N] [--opening-plies 6] [--max-plies 320] [--isready-each-game 0|1]";
     #[derive(Default)]
     struct Side {
         bin: Option<String>,
@@ -2290,6 +2295,7 @@ fn run_yane_vs_yane_ex(args: &[String]) -> Result<(), String> {
     }
     let (mut a, mut b) = (Side::default(), Side::default());
     let (mut seed, mut games, mut opening_plies, mut max_plies) = (20260622_u64, 400_u64, 6_usize, 320_usize);
+    let mut isready_each_game = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value\n{usage}"))?;
@@ -2314,6 +2320,7 @@ fn run_yane_vs_yane_ex(args: &[String]) -> Result<(), String> {
             "--games" => games = num(value)?,
             "--opening-plies" => opening_plies = num(value)? as usize,
             "--max-plies" => max_plies = num(value)? as usize,
+            "--isready-each-game" => isready_each_game = num(value)? != 0,
             _ => return Err(format!("unknown flag {flag}\n{usage}")),
         }
     }
@@ -2345,7 +2352,8 @@ fn run_yane_vs_yane_ex(args: &[String]) -> Result<(), String> {
         .map_err(|err| format!("failed to start B (anchor/baseline): {err}"))?;
     let sprt_cfg = SprtConfig { elo0: 0.0, elo1: 10.0, alpha: 0.05, beta: 0.05 };
     let (llr_lower, llr_upper) = bounds(&sprt_cfg);
-    println!("yane-vs-yane-ex bin_a={bin_a} eval_dir_a(cand)={eval_a} bin_b={bin_b} eval_dir_b(base)={eval_b} seed={seed} max_games={games} opening_plies={opening_plies} max_plies={max_plies}");
+    let fresh_note = if isready_each_game { " isready_each_game=1" } else { "" };
+    println!("yane-vs-yane-ex bin_a={bin_a} eval_dir_a(cand)={eval_a} bin_b={bin_b} eval_dir_b(base)={eval_b} seed={seed} max_games={games} opening_plies={opening_plies} max_plies={max_plies}{fresh_note}");
     println!("yane_options=USI_OwnBook:false,Threads:1,MinimumThinkingTime:0,NetworkDelay:0,NetworkDelay2:0 extra_a=[{}] extra_b=[{}] go_a='{go_a}' go_b='{go_b}'", fmt_opts(&a.opts), fmt_opts(&b.opts));
     println!("sprt elo0=0 elo1=10 alpha=0.05 beta=0.05 llr_bounds=[{llr_lower:.3},{llr_upper:.3}] (W/D/L from candidate A perspective, recorded only)");
     run_yane_pair_series(
@@ -2359,6 +2367,7 @@ fn run_yane_vs_yane_ex(args: &[String]) -> Result<(), String> {
         max_plies,
         &sprt_cfg,
         &format!("summary_go_a='{go_a}' go_b='{go_b}'"),
+        isready_each_game,
     )
 }
 

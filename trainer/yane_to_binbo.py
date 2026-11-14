@@ -28,6 +28,7 @@ import cshogi
 import numpy as np
 
 from trainer import kp
+from trainer import progress
 from trainer import yane_nnue as yn
 from trainer import yane_index_map as ym
 from trainer.quant_format import header as quant_header
@@ -68,17 +69,40 @@ def yane_forward_int(parsed: dict, board: cshogi.Board) -> int:
     return _trunc_div(o2, FV_SCALE)
 
 
+def _ft_views(parsed: dict) -> dict:
+    return {"_ftw2d": parsed["ft_w"].astype(np.int64).reshape(yn.KIN, len(parsed["ft_bias"])),
+            "_ftb": parsed["ft_bias"].astype(np.int64)}
+
+
+def _layer_views(L: list) -> dict:
+    views = {}
+    for i in range(3):
+        views[f"_w{i}"] = L[i]["weight"].astype(np.int64).reshape(L[i]["out"], L[i]["pin"])
+        views[f"_b{i}"] = L[i]["bias"].astype(np.int64)
+    return views
+
+
 def _attach_int_views(parsed: dict) -> dict:
-    parsed["_ftw2d"] = parsed["ft_w"].astype(np.int64).reshape(yn.KIN, len(parsed["ft_bias"]))
-    parsed["_ftb"] = parsed["ft_bias"].astype(np.int64)
-    L = parsed["layers"]
-    parsed["_w0"] = L[0]["weight"].astype(np.int64).reshape(L[0]["out"], L[0]["pin"])
-    parsed["_b0"] = L[0]["bias"].astype(np.int64)
-    parsed["_w1"] = L[1]["weight"].astype(np.int64).reshape(L[1]["out"], L[1]["pin"])
-    parsed["_b1"] = L[1]["bias"].astype(np.int64)
-    parsed["_w2"] = L[2]["weight"].astype(np.int64).reshape(L[2]["out"], L[2]["pin"])
-    parsed["_b2"] = L[2]["bias"].astype(np.int64)
+    layers = parsed["layers"]   # a stacked nn.bin has none (KeyError): use yane_forward_int_stacked
+    parsed.update(_ft_views(parsed))
+    parsed.update(_layer_views(layers))
     return parsed
+
+
+def yane_forward_int_stacked(parsed: dict, board: cshogi.Board, coef: np.ndarray, thr: np.ndarray) -> int:
+    """Task 269: exact deployed eval of a stacked nn.bin (``yane_nnue.parse`` with "stacks").
+
+    The board's stack is its progress bucket, counted from the board in YaneuraOu's numbering
+    (``progress.z_from_board`` + ``bucket_of``; ``coef`` / ``thr`` = ``progress.load`` of the
+    progress.bin next to nn.bin). That stack's layers then go through ``yane_forward_int``
+    unchanged, on the feature transformer all stacks share."""
+    if len(parsed["stacks"]) != len(thr) + 1:
+        raise ValueError(f"nn.bin has {len(parsed['stacks'])} stacks, the progress file {len(thr) + 1}")
+    if "_stack_views" not in parsed:
+        ft = _ft_views(parsed)
+        parsed["_stack_views"] = [{**ft, **_layer_views(layers)} for layers in parsed["stacks"]]
+    stack = int(progress.bucket_of(progress.z_from_board(board, coef), thr))
+    return yane_forward_int(parsed["_stack_views"][stack], board)
 
 
 def convert(parsed: dict, R: np.ndarray, scale_cp: float = 1.0) -> bytes:

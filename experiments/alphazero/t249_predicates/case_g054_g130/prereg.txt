@@ -1,0 +1,10 @@
+試験用 (50,000-99,999) で 1 回だけ確かめること (開発用の値) — 書いてから試験用を開く
+T1 tool --final p_calm_taikou: rank corr > 0 (dev +0.082)
+T2 tool --final p_mutual_attack: top-5% mean > rest (dev 9.07 vs 6.74); rank corr ~0 or negative (dev -0.029)
+S1 quiet (hand<=2, board>=34): 対抗形 mean|b-r| >= 1.8x 相居飛車 (dev 421 vs 190); gain 対抗形 > 相居飛車 (dev .060 vs .028);
+   share|b|>500 > 2x share|a|>500 in 対抗形 (dev .395 vs .133); share|r|>500 < .02
+S2 quiet: slope on dkgs2: b > 2*a, |r| < 20 (dev 114 / 40 / 0)
+S3 end (hand>=8), katt1_them-katt1_us>=2 & mat_diff<=-3: median a - median b >= +150 and |med a - med r| < |med b - med r| (dev -461/-167/-166)
+S4 end: slope on (katt1_us - katt1_them): r < b, |a-r| < |b-r| (dev b -13 a -37 r -48)
+S5 krank_us>=6: mean gain < 0 (dev ~-0.015); mat_diff>=16: mean(a-r) < mean(b-r) (dev -291 vs -131)
+S6 corr(a,r) > corr(b,r) in mid and end; quiet linear-recalibrated |wr err| differ by < .003

@@ -9,8 +9,10 @@ from torch.nn import functional as F
 
 try:
     from . import kp
+    from . import progress as progress_mod
 except ImportError:
     import kp
+    import progress as progress_mod
 
 
 DEFAULT_EVAL_SCALE_CP = 600.0
@@ -78,27 +80,58 @@ def fold_ft_factor(state: dict) -> dict:
     return state
 
 
+# Task 269: per-stack deltas of the later layers, [stacks, *shape of the shared tensor].
+STACK_LAYERS = (("l0.weight", "l0_dw"), ("l0.bias", "l0_db"), ("l1.weight", "l1_dw"),
+                ("l1.bias", "l1_db"), ("l2.weight", "l2_dw"), ("l2.bias", "l2_db"))
+STACK_KEYS = tuple(delta for _, delta in STACK_LAYERS)
+PROGRESS_KEYS = ("progress_coef", "progress_table", "progress_thr")
+
+
+def _quantize(t: torch.Tensor, scale: float, lim: int, dt) -> np.ndarray:
+    a = np.rint(t.detach().cpu().numpy().astype(np.float64) * scale)
+    return np.clip(a, -lim, lim).astype(dt)
+
+
+def quantize_qat_ft(state: dict) -> dict:
+    """The feature transformer on the BNNQ integer grids (shared by every stack)."""
+    if "ft_factor" in state:
+        raise ValueError("fold_ft_factor() the state (and tie-gather it) before quantizing")
+    return {
+        "emb": _quantize(state["feature_transform.weight"], QAT_FT_W_SCALE, QAT_I16_LIM, np.int16),
+        "ft_bias": _quantize(state["ft_bias"], QAT_FT_B_SCALE, QAT_I16_LIM, np.int16),
+    }
+
+
+def quantize_qat_layers(state: dict, scale_cp: float) -> dict:
+    """The later layers (l0/l1/l2 of ONE stack) on the BNNQ integer grids."""
+    ow, ob = qat_out_scales(scale_cp)
+    return {
+        "w0": _quantize(state["l0.weight"], QAT_HID_W_SCALE, QAT_I8_LIM, np.int8),
+        "b0": _quantize(state["l0.bias"], QAT_HID_B_SCALE, QAT_I32_LIM, np.int32),
+        "w1": _quantize(state["l1.weight"], QAT_HID_W_SCALE, QAT_I8_LIM, np.int8),
+        "b1": _quantize(state["l1.bias"], QAT_HID_B_SCALE, QAT_I32_LIM, np.int32),
+        "w2": _quantize(state["l2.weight"], ow, QAT_I8_LIM, np.int8),
+        "b2": _quantize(state["l2.bias"], ob, QAT_I32_LIM, np.int32),
+    }
+
+
 def quantize_qat_state(state: dict, scale_cp: float) -> dict:
     """Quantize a QATSharedNNUE state_dict to the BNNQ integer grids (Task 058). Uses
     the SAME scales as the model's fake-quant, so the int forward reproduces the float
-    forward. Returns numpy int arrays for the BNNQ writer (export_nnue.export_qat)."""
-    if "ft_factor" in state:
-        raise ValueError("fold_ft_factor() the state (and tie-gather it) before quantizing")
-    def q(key: str, scale: float, lim: int, dt) -> np.ndarray:
-        a = np.rint(state[key].detach().cpu().numpy().astype(np.float64) * scale)
-        return np.clip(a, -lim, lim).astype(dt)
+    forward. Returns numpy int arrays for the BNNQ writer (export_nnue.export_qat).
+    Single stack only: a stacked state (Task 269) is quantized per stack, see stack_states."""
+    if STACK_KEYS[0] in state:
+        raise ValueError("stacked state: quantize_qat_layers() each of stack_states(state)")
+    return {**quantize_qat_ft(state), **quantize_qat_layers(state, scale_cp)}
 
-    ow, ob = qat_out_scales(scale_cp)
-    return {
-        "emb": q("feature_transform.weight", QAT_FT_W_SCALE, QAT_I16_LIM, np.int16),
-        "ft_bias": q("ft_bias", QAT_FT_B_SCALE, QAT_I16_LIM, np.int16),
-        "w0": q("l0.weight", QAT_HID_W_SCALE, QAT_I8_LIM, np.int8),
-        "b0": q("l0.bias", QAT_HID_B_SCALE, QAT_I32_LIM, np.int32),
-        "w1": q("l1.weight", QAT_HID_W_SCALE, QAT_I8_LIM, np.int8),
-        "b1": q("l1.bias", QAT_HID_B_SCALE, QAT_I32_LIM, np.int32),
-        "w2": q("l2.weight", ow, QAT_I8_LIM, np.int8),
-        "b2": q("l2.bias", ob, QAT_I32_LIM, np.int32),
-    }
+
+def stack_states(state: dict) -> list[dict]:
+    """The later layers of every stack (Task 269): shared + delta[k], the same float32 sum
+    the forward fake-quantizes. A state without stacks gives its l0/l1/l2 as the one stack."""
+    if STACK_KEYS[0] not in state:
+        return [{shared: state[shared] for shared, _ in STACK_LAYERS}]
+    return [{shared: state[shared] + state[delta][k] for shared, delta in STACK_LAYERS}
+            for k in range(state[STACK_KEYS[0]].shape[0])]
 
 
 def eval_to_winrate(eval_cp: torch.Tensor, scale_cp: float = DEFAULT_EVAL_SCALE_CP) -> torch.Tensor:
@@ -241,6 +274,13 @@ class QATSharedNNUE(nn.Module):
       effective weight is W[k, p] + V[p]. V learns from every position with p, W learns
       the king-specific remainder. Fake quant and the export act on the merged table
       (``fold_ft_factor``), so the deployed network and its forward are unchanged.
+    - optional ``stacks`` > 1 (Task 269): the later layers exist once per stack, and each
+      position uses the stack of its progress bucket (``trainer.progress``, computed from the
+      raw feature indices with the fixed coefficients in ``progress``). ``l0/l1/l2`` are the
+      part shared by all stacks and ``l*_dw/l*_db`` [stacks, ...] the per-stack deltas (init 0,
+      so a fresh stacked model computes exactly what the single one does). The effective
+      weight of stack k is shared + delta[k]; fake quant and the export act on that sum.
+      The feature transformer is untouched. With ``stacks`` = 1 nothing is added.
 
     ``forward`` returns a logit like ``CanonicalNNUE``; ``pred = logit * scale_cp`` is the
     centipawn eval, equal to the deployed int forward's ``o2 / FV_SCALE``. The network
@@ -260,6 +300,9 @@ class QATSharedNNUE(nn.Module):
         factorize: bool = False,
         sparse_ft: bool = False,
         hidden_dim2: int | None = None,
+        lazy_ft_adam: bool = False,
+        stacks: int = 1,
+        progress=None,
     ) -> None:
         super().__init__()
         self.feature_dim = feature_dim
@@ -270,6 +313,9 @@ class QATSharedNNUE(nn.Module):
         self.fake_quant = fake_quant
         self.scale_cp = scale_cp
         self.sparse_ft = sparse_ft  # Task 135: build the effective table for this batch only.
+        if lazy_ft_adam and not sparse_ft:
+            raise ValueError("lazy FT Adam requires sparse_ft")
+        self.lazy_ft_adam = lazy_ft_adam
         # Tie (Task 059): features that share a YaneuraOu HalfKP slot (the gold collapse)
         # are mapped to one representative row, and the 2 side rows to a frozen PAD row, so
         # the trained eval is exactly representable in YaneuraOu's fe_end=1548 / no-side
@@ -290,6 +336,24 @@ class QATSharedNNUE(nn.Module):
         self.l0 = nn.Linear(2 * feature_dim, hidden_dim)
         self.l1 = nn.Linear(hidden_dim, self.hidden_dim2)
         self.l2 = nn.Linear(self.hidden_dim2, 1)
+        self.stacks = stacks
+        if stacks < 1 or (stacks > 1) != (progress is not None):
+            raise ValueError("stacks > 1 and progress (trainer.progress.load) go together")
+        if stacks > 1:
+            # Task 269. progress = (coef int32[125388], ascending thresholds int32[stacks - 1]) as returned
+            # by trainer.progress.load. All three buffers are saved, so a checkpoint carries the bucket rule
+            # it was trained with (the export rebuilds progress.bin from progress_coef and progress_thr).
+            if total_features != kp.CANONICAL_SHARED_TOTAL:
+                raise ValueError("stacks need the shared HalfKP feature numbering")
+            coef, thr = (np.asarray(a) for a in progress)
+            if coef.shape != (progress_mod.N_COEF,) or thr.shape != (stacks - 1,) or \
+                    np.any(np.diff(thr.astype(np.int64)) <= 0):
+                raise ValueError(f"progress {coef.shape} {thr.tolist()} does not fit {stacks} stacks")
+            self.register_buffer("progress_coef", torch.tensor(coef, dtype=torch.int32))
+            self.register_buffer("progress_table", torch.tensor(progress_mod.binbo_table(coef)))
+            self.register_buffer("progress_thr", torch.tensor(thr, dtype=torch.int64))
+            for shared, delta in STACK_LAYERS:
+                self.register_parameter(delta, nn.Parameter(torch.zeros(stacks, *self.get_parameter(shared).shape)))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -300,6 +364,8 @@ class QATSharedNNUE(nn.Module):
         for lin in (self.l0, self.l1, self.l2):
             nn.init.kaiming_uniform_(lin.weight, nonlinearity="relu")
             nn.init.zeros_(lin.bias)
+        for delta in STACK_KEYS if self.stacks > 1 else ():
+            nn.init.zeros_(self.get_parameter(delta))
 
     def ft_weight(self) -> torch.Tensor:
         """The effective feature table (merged with the factorizer when on)."""
@@ -356,13 +422,24 @@ class QATSharedNNUE(nn.Module):
         if self.tied:
             flat = self.collapse_map[flat]
         rows, inverse = torch.unique(flat, return_inverse=True)
-        w = F.embedding(rows, self.feature_transform.weight)
-        if self.factorize:
-            factor = F.embedding(rows.remainder(kp.FEATURES_PER_KING), self.ft_factor)
-            w = w + factor * (rows < kp.VIEW_DIM).unsqueeze(1)
-        w = self._qw(w, QAT_FT_W_SCALE, QAT_I16_LIM)
         pad = rows.numel()  # the appended zero row
-        w = torch.cat([w, w.new_zeros((1, w.shape[1]))])
+        if getattr(self, "table_kernel", False):
+            # Task 271: the same table, bit for bit, in one GPU kernel (trainer/ft_kernels.py).
+            if not (self.lazy_ft_adam and self.factorize and self.fake_quant):
+                raise RuntimeError("the FT table kernel needs lazy FT Adam, the factorizer and fake quantization")
+            try:
+                from .ft_kernels import TouchedTable
+            except ImportError:
+                from ft_kernels import TouchedTable
+            w = TouchedTable.apply(self.feature_transform.weight, self.ft_factor, rows, QAT_FT_W_SCALE, QAT_I16_LIM)
+        else:
+            w = (F.embedding(rows, self.feature_transform.weight, sparse=True) if self.lazy_ft_adam
+                 else F.embedding(rows, self.feature_transform.weight))
+            if self.factorize:
+                factor = F.embedding(rows.remainder(kp.FEATURES_PER_KING), self.ft_factor)
+                w = w + factor * (rows < kp.VIEW_DIM).unsqueeze(1)
+            w = self._qw(w, QAT_FT_W_SCALE, QAT_I16_LIM)
+            w = torch.cat([w, w.new_zeros((1, w.shape[1]))])
         if self.pad_idx is not None:
             inverse = torch.where(flat == self.pad_idx, pad, inverse)
         ftb = self._qw(self.ft_bias, QAT_FT_B_SCALE, QAT_I16_LIM)
@@ -372,7 +449,30 @@ class QATSharedNNUE(nn.Module):
         return self.dropout(torch.cat([torch.clamp(own + ftb, 0.0, 1.0),
                                        torch.clamp(opp + ftb, 0.0, 1.0)], dim=1))
 
-    def forward_hidden_from_features(self, features: torch.Tensor) -> torch.Tensor:
+    def stack_index(self, own_flat, own_off, opp_flat, opp_off) -> torch.Tensor:
+        """Task 269: each position's stack, from the RAW feature indices (before the tie's collapse map)."""
+        return progress_mod.bucket_torch(own_flat, own_off, opp_flat, opp_off,
+                                         self.progress_table, self.progress_thr)
+
+    def _stacked_affine(self, x, shared: str, w_scale: float, b_scale: float, stack) -> torch.Tensor:
+        """Task 269: one later layer of every stack (shared + delta, fake-quantized with the single layer's
+        scales and limits), then each position's own stack. x [B, in] -> [B, out].
+
+        One F.linear per stack, i.e. the single layer's own call: zero deltas then reproduce the single
+        model bit for bit. (One wide matmul over all stacks is the same arithmetic but differs from it in
+        the last float bits, which the fake-quant floor turns into whole activation steps.)"""
+        if stack is None:
+            raise ValueError("a stacked model needs each position's stack index (stack_index) here")
+        lin = getattr(self, shared)
+        w = self._qw(lin.weight.unsqueeze(0) + self.get_parameter(f"{shared}_dw"), w_scale, QAT_I8_LIM)
+        b = self._qw(lin.bias.unsqueeze(0) + self.get_parameter(f"{shared}_db"), b_scale, QAT_I32_LIM)
+        out = torch.stack([F.linear(x, wk, bk) for wk, bk in zip(w.unbind(0), b.unbind(0))], dim=1)
+        return out[torch.arange(x.shape[0], device=x.device), stack]
+
+    def forward_hidden_from_features(self, features: torch.Tensor, stack=None) -> torch.Tensor:
+        if self.stacks > 1:
+            h0 = self._clamped_act(self._stacked_affine(features, "l0", QAT_HID_W_SCALE, QAT_HID_B_SCALE, stack))
+            return self._clamped_act(self._stacked_affine(h0, "l1", QAT_HID_W_SCALE, QAT_HID_B_SCALE, stack))
         w0 = self._qw(self.l0.weight, QAT_HID_W_SCALE, QAT_I8_LIM)
         b0 = self._qw(self.l0.bias, QAT_HID_B_SCALE, QAT_I32_LIM)
         h0 = self._clamped_act(F.linear(features, w0, b0))
@@ -387,8 +487,9 @@ class QATSharedNNUE(nn.Module):
         opp_flat: torch.Tensor,
         opp_off: torch.Tensor,
     ) -> torch.Tensor:
+        stack = self.stack_index(own_flat, own_off, opp_flat, opp_off) if self.stacks > 1 else None
         features = self.forward_features(own_flat, own_off, opp_flat, opp_off)
-        return self.forward_hidden_from_features(features)
+        return self.forward_hidden_from_features(features, stack)
 
     def forward(
         self,
@@ -397,11 +498,17 @@ class QATSharedNNUE(nn.Module):
         opp_flat: torch.Tensor,
         opp_off: torch.Tensor,
     ) -> torch.Tensor:
+        if self.stacks > 1:
+            stack = self.stack_index(own_flat, own_off, opp_flat, opp_off)
+            features = self.forward_features(own_flat, own_off, opp_flat, opp_off)
+            return self.forward_output(self.forward_hidden_from_features(features, stack), stack)
         h1 = self.forward_hidden(own_flat, own_off, opp_flat, opp_off)
         return self.forward_output(h1)
 
-    def forward_output(self, h1: torch.Tensor) -> torch.Tensor:
+    def forward_output(self, h1: torch.Tensor, stack=None) -> torch.Tensor:
         ow, ob = qat_out_scales(self.scale_cp)
+        if self.stacks > 1:
+            return self._stacked_affine(h1, "l2", ow, ob, stack).squeeze(-1)
         w2 = self._qw(self.l2.weight, ow, QAT_I8_LIM)
         b2 = self._qw(self.l2.bias, ob, QAT_I32_LIM)
         return F.linear(h1, w2, b2).squeeze(-1)

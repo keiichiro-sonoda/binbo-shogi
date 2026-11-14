@@ -37,6 +37,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import contextlib
+import hashlib
+import math
 import json
 import os
 import time
@@ -48,11 +51,13 @@ from torch import nn
 
 try:
     from . import kp
-    from .nnue import (DEFAULT_EVAL_SCALE_CP, CanonicalNNUE, KppNNUE, MinimalNNUE,
+    from . import progress as progress_mod
+    from .nnue import (DEFAULT_EVAL_SCALE_CP, PROGRESS_KEYS, STACK_KEYS, CanonicalNNUE, KppNNUE, MinimalNNUE,
                        QATSharedNNUE, eval_to_winrate)
 except ImportError:
     import kp
-    from nnue import (DEFAULT_EVAL_SCALE_CP, CanonicalNNUE, KppNNUE, MinimalNNUE,
+    import progress as progress_mod
+    from nnue import (DEFAULT_EVAL_SCALE_CP, PROGRESS_KEYS, STACK_KEYS, CanonicalNNUE, KppNNUE, MinimalNNUE,
                       QATSharedNNUE, eval_to_winrate)
 
 
@@ -121,6 +126,7 @@ def run_batches(
     row_weight: torch.Tensor | None = None,
     async_loss: bool = False,
     end_at: int | None = None,
+    before_update=None,
 ) -> tuple[float, torch.Tensor]:
     """Run one pass. For `cp`, the model output is scaled to cp (`logit*scale_cp`)
     and compared to the clamped-cp target; `preds` (val only) are predicted cp.
@@ -221,6 +227,8 @@ def run_batches(
                 wdl_loss = nn.functional.binary_cross_entropy_with_logits(logits, wdl_t)
                 loss = (1.0 - wdl_weight) * loss + wdl_weight * wdl_loss
             loss.backward()
+            if before_update is not None:
+                before_update()
             optimizer.step()
         else:
             with torch.no_grad():
@@ -317,12 +325,30 @@ def run_batches_kpp(
 
 
 def main() -> int:
+    with contextlib.ExitStack() as resources:
+        return _main(resources)
+
+
+def _main(resources) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cache_dir", help="dir produced by prepare_data.py")
+    parser.add_argument("cache_dir", nargs="?", help="dir produced by prepare_data.py")
     parser.add_argument("--manifest", help="verified shared HalfKP multi-cache manifest (one val)")
     parser.add_argument("--chunk-manifests", default=argparse.SUPPRESS,
                         help="comma-separated manifests; resident one at a time in CLI order every epoch; "
                              "same val record required; one chunk is an exact --manifest alias")
+    parser.add_argument("--psv-chunks", default=argparse.SUPPRESS,
+                        help="comma list path[:lo:hi]; decode one ahead; CLI chunk order every epoch")
+    parser.add_argument("--psv-threads", type=int, default=argparse.SUPPRESS,
+                        help="Rust decoder threads (default 8)")
+    parser.add_argument("--psv-max-abs-cp", type=int, default=argparse.SUPPRESS,
+                        help="Task 231: train only on --psv-chunks rows with |score| <= N cp (validation unchanged)")
+    parser.add_argument("--val-psv", default=argparse.SUPPRESS,
+                        help="PSV path:lo:hi replacing validation (shared HalfKP only)")
+    parser.add_argument("--val-every-chunks", type=int, default=argparse.SUPPRESS,
+                        help="also validate after every K chunks (default off)")
+    parser.add_argument("--lr-warmup-updates", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--lr-decay-frac", type=float, default=argparse.SUPPRESS,
+                        help="wsd: final fraction of planned updates used for linear decay (default .1)")
     parser.add_argument("--max-steps", type=int, default=None, help="stop after N total optimizer updates; save final weights")
     parser.add_argument("--out", default=None, help="dir to save weights/history (default cache_dir/model)")
     parser.add_argument("--init-weights", default=None,
@@ -344,13 +370,14 @@ def main() -> int:
                         help="Task 149: QAT second hidden width (default: --hidden-dim)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.0, help="Adam L2 weight decay")
-    parser.add_argument("--lr-schedule", choices=["none", "cosine", "step"], default="none",
-                        help="per-epoch LR decay (Task 061). none=constant lr (default, unchanged). "
+    parser.add_argument("--lr-schedule", choices=["none", "cosine", "step", "wsd", "cosine-updates"], default="none",
+                        help="none=constant lr (default). wsd/cosine-updates use per-update LR with "
+                             "planned updates capped by --max-steps; cosine/step use per-epoch LR. "
                              "cosine=CosineAnnealingLR(T_max=epochs, eta_min=lr*lr-min-frac). "
                              "step=StepLR(step=max(1,epochs//3), gamma=lr-step-gamma). Targets the "
                              "epoch-1-then-overfit pattern: keep the fast early descent, then refine.")
     parser.add_argument("--lr-min-frac", type=float, default=0.01,
-                        help="cosine schedule: eta_min = lr * this (default 0.01)")
+                        help="cosine/update schedules: minimum lr fraction (default 0.01)")
     parser.add_argument("--lr-step-gamma", type=float, default=0.3,
                         help="step schedule: multiply lr by this every epochs//3 epochs (default 0.3)")
     parser.add_argument("--scale-cp", type=float, default=DEFAULT_EVAL_SCALE_CP,
@@ -378,7 +405,12 @@ def main() -> int:
     parser.add_argument("--async-loss", action="store_true",
                         help="Task 135: device float64 loss sum; sync at checkpoints/epoch end")
     parser.add_argument("--fast", action="store_true",
-                        help="Task 135: enable sparse FT, fused Adam, async loss; requires --compact-cache")
+                        help="Task 135: sparse FT, fused Adam, async loss; requires compact/manifest/PSV input")
+    parser.add_argument("--lazy-ft-adam", action="store_true",
+                        help="Task 199: row-sparse FT gradients and lazy Adam (global-step bias correction); requires --fast and weight-decay=0")
+    parser.add_argument("--lazy-ft-kernel", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 271: with --lazy-ft-adam on CUDA, run the lazy FT step and the touched-row "
+                             "table as one GPU kernel each (bit-identical weights, about 2.4x faster at width 512)")
     parser.add_argument("--row-mask", default=None,
                         help=".npy bool over the (limited) train rows; False rows are never trained on")
     parser.add_argument("--vm", action="store_true",
@@ -436,6 +468,16 @@ def main() -> int:
                         help="tie features that share a YaneuraOu HalfKP slot (gold collapse) + drop the "
                              "side feature (Task 059), so the trained eval is bit-exact writable to nn.bin "
                              "via trainer/binbo_to_yane.py. Requires --qat.")
+    # Task 269. All three are absent unless given, so run identities and configs of other runs do not change.
+    parser.add_argument("--stacks", type=int, default=argparse.SUPPRESS,
+                        help="Task 269: QAT later layers once per progress bucket (a shared part + a per-stack "
+                             "delta that starts at 0). S > 1 needs --progress. Default 1 = no stacks")
+    parser.add_argument("--progress", default=argparse.SUPPRESS,
+                        help="Task 269: progress file (trainer/progress.py) whose buckets pick each position's "
+                             "stack; its number of buckets must be --stacks")
+    parser.add_argument("--init-single-stack", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 269: --init-weights is a single-stack checkpoint of the same shape; it fills "
+                             "the shared part and the per-stack deltas start at 0 (needs --stacks > 1)")
     parser.add_argument("--eval-npy", default=None,
                         help="teacher-label swap (Task 055): dir with {train,val}_dlshogi_evals.npy "
                              "(cp, aligned to the cache positions) to use as the cp target instead of "
@@ -454,6 +496,40 @@ def main() -> int:
     args = parser.parse_args()
     # Remove the new CLI field entirely to retain legacy run identities/history.
     chunk_arg = vars(args).pop('chunk_manifests', None)
+    psv_arg = getattr(args, 'psv_chunks', None)
+    val_psv = getattr(args, 'val_psv', None)
+    val_every = getattr(args, 'val_every_chunks', 0)
+    update_schedule = args.lr_schedule in ('wsd', 'cosine-updates')
+    if psv_arg is not None and (args.manifest or args.compact_cache or chunk_arg is not None):
+        parser.error('--psv-chunks is mutually exclusive with --manifest/--compact-cache/--chunk-manifests')
+    if psv_arg is not None and (args.eval_npy or args.limit_train or args.row_mask or args.row_weight):
+        parser.error('--psv-chunks replaces --eval-npy/--limit-train/--row-mask/--row-weight; use ranges')
+    max_abs_cp = getattr(args, 'psv_max_abs_cp', None)
+    if max_abs_cp is not None and (psv_arg is None or update_schedule or max_abs_cp < 0):
+        # update schedules count planned updates from the full chunk rows, so they would not match the kept rows
+        parser.error('--psv-max-abs-cp needs --psv-chunks, N >= 0 and no update-count LR schedule')
+    if not args.cache_dir and not (psv_arg and val_psv and args.out):
+        parser.error('cache_dir required unless --psv-chunks, --val-psv and --out are given')
+    if val_every < 0 or (val_every and not (psv_arg or chunk_arg)):
+        parser.error('--val-every-chunks requires chunk input and K>0')
+    if update_schedule:
+        args.lr_warmup_updates = getattr(args, 'lr_warmup_updates', 0)
+        args.lr_decay_frac = getattr(args, 'lr_decay_frac', .1)
+        if args.lr_warmup_updates < 0 or not 0 < args.lr_decay_frac <= 1 or not 0 <= args.lr_min_frac <= 1:
+            parser.error('invalid update LR warmup/decay/min fraction')
+        if args.kpp_zone or args.epochs < 1 or args.batch_size < 1:
+            parser.error('update schedules require KP, epochs>0 and batch-size>0')
+    elif hasattr(args, 'lr_warmup_updates') or hasattr(args, 'lr_decay_frac'):
+        parser.error('--lr-warmup-updates/--lr-decay-frac require an update schedule')
+    stream = None
+    if psv_arg is not None or val_psv:
+        try:
+            from . import psv_stream
+        except ImportError:
+            import psv_stream
+        args.psv_threads = getattr(args, 'psv_threads', 8)
+        stream = psv_stream.Stream(psv_arg, args.psv_threads, max_abs_cp)
+        resources.callback(stream.close)
     chunk_paths = None
     chunks = None
     if chunk_arg is not None:
@@ -465,12 +541,21 @@ def main() -> int:
         if len(chunk_paths) > 1 and (args.row_mask or args.row_weight):
             parser.error("multiple chunks require masks in their manifests; --row-mask/--row-weight unsupported")
         args.manifest = chunk_paths[0]
+    if psv_arg is not None:
+        chunks = stream
+    if chunk_arg is not None or psv_arg is not None or update_schedule or val_psv:
         try:
             from . import chunked_cache
         except ImportError:
             import chunked_cache
     if args.hidden_dim2 is not None and (not args.qat or args.hidden_dim2 < 1):
         parser.error("--hidden-dim2 needs --qat and a positive width")
+    stacks = getattr(args, 'stacks', 1)
+    progress_path = getattr(args, 'progress', None)
+    if stacks < 1 or (stacks > 1) != (progress_path is not None) or (stacks > 1 and not args.qat):
+        parser.error("--stacks S (S > 1) and --progress PATH go together and need --qat")
+    if hasattr(args, 'init_single_stack') and (stacks == 1 or not args.init_weights):
+        parser.error("--init-single-stack needs --stacks > 1 and --init-weights")
     if args.epochs < 0:
         parser.error("--epochs must be nonnegative (0: Task 149 initialization-only check)")
     if args.max_steps is not None and (args.max_steps < 1 or args.kpp_zone or args.epochs < 1):
@@ -478,9 +563,11 @@ def main() -> int:
     if args.manifest and (args.compact_cache or args.eval_npy or args.limit_train):
         parser.error("--manifest replaces --compact-cache/--eval-npy/--limit-train")
     if args.fast:
-        if not (args.compact_cache or args.manifest):
-            parser.error("--fast requires --compact-cache DIR (convert it first)")
+        if not (args.compact_cache or args.manifest or psv_arg):
+            parser.error("--fast requires --compact-cache, --manifest, --chunk-manifests or --psv-chunks")
         args.sparse_ft = args.fused_adam = args.async_loss = True
+    if args.lazy_ft_adam and (not args.fast or args.weight_decay != 0 or args.kpp_zone):
+        parser.error("--lazy-ft-adam requires --fast, a QAT FT model and --weight-decay 0")
     if args.sparse_ft and not args.qat:
         parser.error("--sparse-ft requires --qat")
     kpp_zone = args.kpp_zone
@@ -493,27 +580,47 @@ def main() -> int:
     ka = args.canonical_shared_ka
     ka_table = ka or kav2  # both use the larger KA table (VIEW_DIM_KA+2)
     # QAT (Task 058) uses the same shared own/opp cache layout as --canonical-shared.
+    if psv_arg is not None and not qat:
+        args.canonical_shared = True
     shared = args.canonical_shared or ka_table or kpp_zone or qat
 
     out_dir = args.out or os.path.join(args.cache_dir, "model")
     os.makedirs(out_dir, exist_ok=True)
     torch.manual_seed(args.seed)
 
-    with open(os.path.join(args.cache_dir, "meta.json"), encoding="utf-8") as f:
-        cache_meta = json.load(f)
+    if args.cache_dir:
+        with open(os.path.join(args.cache_dir, "meta.json"), encoding="utf-8") as f:
+            cache_meta = json.load(f)
+    else:
+        cache_meta = dict(features_per_position=77, total_features=kp.CANONICAL_SHARED_TOTAL,
+                          canonical_shared=True, val_shards=[])
+    if (psv_arg is not None or val_psv) and (not shared or ka_table or kpp_zone or args.canonical):
+        parser.error('PSV requires a shared HalfKP model')
     features_per_pos = cache_meta["features_per_position"]
-    if (args.compact_cache or args.manifest) and (not shared or ka_table or kpp_zone or features_per_pos != 77
+    if (args.compact_cache or args.manifest or psv_arg is not None or val_psv) and (not shared or ka_table or kpp_zone or features_per_pos != 77
                                or cache_meta["total_features"] != kp.CANONICAL_SHARED_TOTAL):
         parser.error("--compact-cache requires a shared HalfKP 77-column cache/model")
 
     manifest = None
-    if args.manifest:
+    if psv_arg is not None:
+        class RowSpace:
+            shape = (chunks[0].rows, 77)
+        train_idx = RowSpace()
+        # Chunk targets are built on demand; no full train labels at initialization.
+        train_eval = torch.zeros(1)
+        if val_psv:
+            val_idx = None
+            val_eval = None
+        else:
+            val_idx, val_eval = load_split(args.cache_dir, "val")
+        print(f"psv_chunks order=fixed rows={[c.rows for c in chunks]}", flush=True)
+    elif args.manifest:
         try:
             from .multi_cache import Manifest
         except ImportError:
             from multi_cache import Manifest
         manifest = Manifest(args.manifest)
-        if chunk_paths and len(chunk_paths) > 1:
+        if chunk_paths and (len(chunk_paths) > 1 or val_every):
             chunks = [manifest, *[Manifest(p) for p in chunk_paths[1:]]]
             if any(m.val != manifest.val for m in chunks[1:]):
                 parser.error("all chunk manifests must share the same val record")
@@ -527,18 +634,30 @@ def main() -> int:
             shape = (manifest.rows, 77)
         train_idx = RowSpace()
         train_eval = torch.from_numpy(manifest.vector('labels'))
-        val_idx, val_eval = load_split(manifest.val['cache'], "val")
-        val_eval = torch.from_numpy(np.load(manifest.val['labels']).astype(np.float32))
+        if val_psv:
+            val_idx = val_eval = None
+        else:
+            val_idx, val_eval = load_split(manifest.val['cache'], "val")
+            val_eval = torch.from_numpy(np.load(manifest.val['labels']).astype(np.float32))
     else:
         train_idx, train_eval = load_split(args.cache_dir, "train", mmap=args.mmap or bool(args.compact_cache))
-        val_idx, val_eval = load_split(args.cache_dir, "val")
+        if val_psv:
+            val_idx = val_eval = None
+        else:
+            val_idx, val_eval = load_split(args.cache_dir, "val")
+    val_psv_idx = val_psv_wdl = None
+    if val_psv:
+        # Device selection is the same as below; explicit CPU never touches CUDA.
+        val_device = ('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device
+        val_psv_idx, val_eval, val_psv_wdl = stream.validation(val_psv, val_device)
+        val_idx = val_psv_idx
     # Teacher-label swap (Task 055): replace the cp targets with externally re-scored
     # evals (e.g. dlshogi distillation), aligned to the cache positions. Same KP
     # representation / positions / search / objective -- only the teacher changes.
     if args.eval_npy:
         d = args.eval_npy
         tr = np.load(os.path.join(d, "train_dlshogi_evals.npy"))
-        va = np.load(os.path.join(d, "val_dlshogi_evals.npy"))
+        va = (val_eval.numpy() if val_psv else np.load(os.path.join(d, "val_dlshogi_evals.npy")))
         if tr.shape[0] != train_idx.shape[0] or va.shape[0] != val_idx.shape[0]:
             raise SystemExit(f"--eval-npy shape mismatch: train {tr.shape[0]}!={train_idx.shape[0]} "
                              f"or val {va.shape[0]}!={val_idx.shape[0]}")
@@ -575,6 +694,10 @@ def main() -> int:
     # Task 050 additive term (--wdl-weight) and the Task 051 `wdl` objective with
     # lambda<1 (mix the eval winrate with the actual result).
     def _load_wdl_winrate(split, n_limit=0):
+        if split == 'train' and psv_arg is not None:
+            return np.zeros(1, np.float32), torch.full((1,), .5)
+        if split == 'val' and val_psv_wdl is not None:
+            return val_psv_wdl, torch.from_numpy((val_psv_wdl + 1.0) / 2.0)
         p = os.path.join(args.cache_dir, f"{split}_wdl.npy")
         if not os.path.exists(p):
             raise SystemExit(f"WDL target requested but {p} missing (regenerate cache with WDL teacher data)")
@@ -592,8 +715,11 @@ def main() -> int:
         train_raw, train_result = _load_wdl_winrate("train", args.limit_train)
         _, val_result = _load_wdl_winrate("val")
         train_wdl = train_result  # same winrate tensor reused by the additive path
-        print(f"wdl win/draw/loss={float((train_raw>0).mean()):.2f}/"
-              f"{float((train_raw==0).mean()):.2f}/{float((train_raw<0).mean()):.2f}")
+        if psv_arg is None:
+            print(f"wdl win/draw/loss={float((train_raw>0).mean()):.2f}/"
+                  f"{float((train_raw==0).mean()):.2f}/{float((train_raw<0).mean()):.2f}")
+        else:
+            print('PSV train labels and game results are loaded per chunk')
 
     if objective == "cp":
         train_target = train_eval.clamp(-args.clamp_cp, args.clamp_cp)
@@ -745,7 +871,7 @@ def main() -> int:
 
     device = "cuda" if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())) else "cpu"
     print(f"device={device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else f" (threads={torch.get_num_threads()})"))
-    if args.compact_cache or manifest is not None:
+    if args.compact_cache or manifest is not None or psv_arg is not None:
         try:
             from .compact_cache import CompactCache
         except ImportError:  # direct script run: trainer/ itself is on sys.path
@@ -753,8 +879,11 @@ def main() -> int:
         if chunks is None:
             train_idx = (manifest.resident(device) if manifest is not None else
                          CompactCache(args.compact_cache, "train", device, limit=n_train, source=args.cache_dir))
-        val_idx = CompactCache(manifest.val['compact'] if manifest is not None else args.compact_cache,
-                               "val", device, source=args.cache_dir)
+        if val_psv_idx is not None:
+            val_idx = val_psv_idx
+        elif args.compact_cache or manifest is not None:
+            val_idx = CompactCache(manifest.val['compact'] if manifest is not None else args.compact_cache,
+                                   "val", device, source=args.cache_dir)
         if train_idx.shape[0] != n_train or val_idx.shape[0] != n_val:
             raise SystemExit("compact cache row count mismatch")
         train_target = train_target.to(device) if chunks is None else None
@@ -770,6 +899,9 @@ def main() -> int:
         if chunks is not None:
             # Only the shared validation set stays resident between chunks.
             train_idx = train_wdl = keep_rows = None
+
+    if val_psv_idx is not None:
+        resident_val_target = val_target.to(device)
 
     two_acc = args.canonical or shared
     total_features = (kp.CANONICAL_SHARED_KA_TOTAL if ka_table
@@ -796,6 +928,16 @@ def main() -> int:
             tie_map = build_collapse_map(vm=args.vm)
             n_tied = int((tie_map[:kp.VIEW_DIM] != np.arange(kp.VIEW_DIM)).sum())
             print(f"qat_tie=on collapse_map: {n_tied} features tied to representatives, side->pad")
+        stack_kw = {}
+        if stacks > 1:   # Task 269
+            with open(progress_path, "rb") as f:
+                progress_sha256 = hashlib.sha256(f.read()).hexdigest()
+            coef, thresholds = progress_mod.load(progress_path)
+            if len(thresholds) + 1 != stacks:
+                parser.error(f"--progress has {len(thresholds) + 1} buckets, --stacks is {stacks}")
+            stack_kw = dict(stacks=stacks, progress=(coef, thresholds))
+            print(f"stacks={stacks} progress={progress_path} sha256={progress_sha256} "
+                  f"(later layers = shared + per-stack delta, deltas start at 0)")
         model = QATSharedNNUE(
             total_features=kp.CANONICAL_SHARED_TOTAL,
             feature_dim=args.feature_dim,
@@ -807,6 +949,8 @@ def main() -> int:
             factorize=args.factorize,
             sparse_ft=args.sparse_ft,
             hidden_dim2=args.hidden_dim2,
+            lazy_ft_adam=args.lazy_ft_adam,
+            **stack_kw,
         ).to(device)
         total_features = kp.CANONICAL_SHARED_TOTAL
         if args.factorize:
@@ -829,15 +973,47 @@ def main() -> int:
                   f"->concat({2 * args.feature_dim})->Linear({2 * args.feature_dim},{args.hidden_dim})->...->Linear(...,1)")
     if args.dropout > 0:
         print(f"dropout={args.dropout} (accumulator, train-only)")
+    def check_progress(state, what):
+        """Task 269: a stacked checkpoint carries the progress coefficients and thresholds it was trained
+        with. Loading it would silently replace this run's, so they must already be the --progress file's."""
+        if stacks == 1:
+            return
+        mine = model.state_dict()
+        if not all(k in state and torch.equal(state[k].to(device), mine[k]) for k in PROGRESS_KEYS):
+            raise ValueError(f"{what} is not a stacked checkpoint trained with this --progress file "
+                             "(a single-stack base needs --init-single-stack)")
+
     # Warm-start (Task 066): load champion weights before training. Fresh optimizer (standard
     # warm-start). strict=True so an arch mismatch fails loudly instead of silently dropping rows.
     if args.init_weights:
         state = torch.load(args.init_weights, map_location=device)
-        model.load_state_dict(state)
+        if hasattr(args, 'init_single_stack'):
+            # Task 269: only the per-stack deltas (0) and this run's progress buffers may be absent.
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            if unexpected or set(missing) != {*STACK_KEYS, *PROGRESS_KEYS}:
+                raise ValueError(f"--init-single-stack: {args.init_weights} is not a single-stack checkpoint "
+                                 f"of this shape (missing {sorted(missing)}, unexpected {sorted(unexpected)})")
+            print("init_single_stack=on (shared part from the checkpoint, per-stack deltas 0)")
+        else:
+            check_progress(state, f"--init-weights {args.init_weights}")
+            model.load_state_dict(state)
         print(f"init_weights={args.init_weights} (warm-start: loaded prior-gen weights before training)")
-    optimizer = (torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
-                 if args.fused_adam else
-                 torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay))
+    if args.lazy_ft_adam:
+        try:
+            from .lazy_adam import LazyFTAdam
+        except ImportError:
+            from lazy_adam import LazyFTAdam
+        optimizer = LazyFTAdam(model, lr=args.lr, row_kernel=getattr(args, "lazy_ft_kernel", False))
+        if getattr(args, "lazy_ft_kernel", False):
+            if device != "cuda" or not (args.factorize and model.fake_quant):
+                parser.error("--lazy-ft-kernel needs CUDA, --factorize and fake quantization")
+            model.table_kernel = True   # Task 271: the touched-row table as one kernel too (trainer/ft_kernels.py)
+        print("lazy_ft_adam=on (global-step bias correction; factorizer stays dense)"
+              + (" row_kernel=on" if getattr(args, "lazy_ft_kernel", False) else ""))
+    else:
+        optimizer = (torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
+                     if args.fused_adam else
+                     torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay))
     # Optional per-epoch LR decay (Task 061). None => constant lr (identical to prior behavior).
     if args.lr_schedule == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -850,6 +1026,30 @@ def main() -> int:
     if scheduler is not None:
         print(f"lr_schedule={args.lr_schedule} lr0={args.lr:g} "
               f"(min_frac={args.lr_min_frac:g} step_gamma={args.lr_step_gamma:g})")
+    planned_updates = None
+    before_update = None
+    if update_schedule:
+        try:
+            from .update_lr import learning_rate
+        except ImportError:
+            from update_lr import learning_rate
+        counts = ([int(m.vector('mask').sum()) for m in chunks] if chunks is not None and psv_arg is None
+                  else [m.rows for m in chunks] if chunks is not None
+                  else [len(keep_rows) if keep_rows is not None else n_train])
+        planned_updates = args.epochs * sum(math.ceil(n / args.batch_size) for n in counts)
+        if args.max_steps is not None:
+            planned_updates = min(planned_updates, args.max_steps)
+        if args.lr_warmup_updates >= planned_updates and args.lr_warmup_updates:
+            parser.error('--lr-warmup-updates must be less than planned updates')
+        schedule_cursor = 0
+        def before_update():
+            nonlocal schedule_cursor
+            schedule_cursor += 1
+            value = learning_rate(args.lr_schedule, schedule_cursor, planned_updates, args.lr,
+                                  args.lr_warmup_updates, args.lr_decay_frac, args.lr_min_frac)
+            for group in optimizer.param_groups:
+                group['lr'] = value
+        print(f'planned_updates={planned_updates} lr_schedule={args.lr_schedule}', flush=True)
     generator = torch.Generator().manual_seed(args.seed)
 
     def do_pass(idx, kpp, tgt, order, train_flag, opt, use_mirror):
@@ -861,7 +1061,7 @@ def main() -> int:
                 optimizer=opt, kp_mirror=(mirror_perm if use_mirror else None),
                 kpp_mirror=kpp_mirror, gen=generator, device=device)
         return run_batches(
-            model, idx, (resident_val_target if (args.compact_cache or manifest is not None) and not train_flag else tgt),
+            model, idx, (resident_val_target if (args.compact_cache or manifest is not None or val_psv_idx is not None) and not train_flag else tgt),
             args.batch_size, features_per_pos, order,
             train=train_flag, objective=objective, criterion=criterion, scale_cp=scale_cp,
             optimizer=opt, mirror_perm=(mirror_perm if use_mirror else None), gen=generator,
@@ -896,18 +1096,23 @@ def main() -> int:
         os.replace(tmp, path)
 
     run_identity = None
-    if args.manifest or args.max_steps is not None:
+    if args.manifest or args.max_steps is not None or psv_arg is not None or val_psv or update_schedule:
         run_identity = dict(vars(args))
+        if not args.lazy_ft_adam:  # Keep default artifacts and old resume identities byte-identical.
+            run_identity.pop('lazy_ft_adam')
         for key in ('resume', 'checkpoint_minutes', 'stop_file'):
             run_identity.pop(key)
+        run_identity.pop('lazy_ft_kernel', None)  # Task 271: same bits either way, so a run may switch on resume
         run_identity['manifest_sha256'] = manifest.identity if manifest is not None else None
-        if chunks is not None:
+        if stacks > 1:   # Task 269: the file's content, not only its path (already in the arguments)
+            run_identity['progress_sha256'] = progress_sha256
+        if chunks is not None and chunk_paths:
             try:
                 from .multi_cache import file_stamp
             except ImportError:
                 from multi_cache import file_stamp
             run_identity['chunks'] = [file_stamp(p) for p in chunk_paths]
-        if manifest is None:
+        if manifest is None and psv_arg is None:
             try:
                 from .multi_cache import file_stamp
                 from .compact_cache import source_stamp
@@ -918,6 +1123,17 @@ def main() -> int:
             label_paths = ([os.path.join(args.eval_npy, f'{s}_dlshogi_evals.npy') for s in ('train', 'val')]
                            if args.eval_npy else [os.path.join(args.cache_dir, f'{s}_evals.npy') for s in ('train', 'val')])
             run_identity['label_stamps'] = [file_stamp(p) for p in label_paths]
+        if psv_arg is not None:
+            run_identity['chunks'] = stream.identities()
+        if stream is not None:
+            try:
+                from .multi_cache import file_stamp
+            except ImportError:
+                from multi_cache import file_stamp
+            run_identity['decoder_stamp'] = file_stamp(stream.binary)
+        if val_psv:
+            vp, vlo, vhi = psv_stream.parse_range(val_psv)
+            run_identity['val_psv_stamp'] = dict(source=file_stamp(vp), lo=vlo, hi=vhi)
         if args.row_mask or args.row_weight:
             try:
                 from .multi_cache import file_stamp
@@ -930,9 +1146,12 @@ def main() -> int:
         # CPU: the generator states must be CPU ByteTensors; load_state_dict moves the
         # model and optimizer tensors to their parameters' device.
         resume = torch.load(state_path, map_location="cpu", weights_only=False)
-        if args.manifest or args.max_steps is not None:
+        if ('lazy_ft' in resume['optimizer']) != args.lazy_ft_adam:
+            raise ValueError("resume optimizer changed: --lazy-ft-adam must match the checkpoint")
+        if args.manifest or args.max_steps is not None or psv_arg is not None or val_psv or update_schedule:
             if resume.get('run_identity') != run_identity:
                 raise ValueError("resume arguments or manifest changed")
+        check_progress(resume["model"], f"--resume {state_path}")
         model.load_state_dict(resume["model"])
         optimizer.load_state_dict(resume["optimizer"])
         if args.fused_adam:
@@ -947,7 +1166,7 @@ def main() -> int:
         if scheduler is not None and resume["scheduler"] is not None:
             scheduler.load_state_dict(resume["scheduler"])
         generator.set_state(resume["generator"])
-        if chunk_paths and 'rng' in resume:
+        if (chunk_paths or psv_arg is not None or update_schedule or val_psv) and 'rng' in resume:
             chunked_cache.restore_rng(resume['rng'])
         print(f"resume={state_path} epoch={resume['epoch']} cursor={resume['cursor']} "
               f"saved_at={time.strftime('%F %T', time.localtime(resume['saved_at']))}")
@@ -964,6 +1183,8 @@ def main() -> int:
         start_epoch = resume["epoch"]
 
     updates = resume.get("updates", 0) if resume is not None else 0
+    if update_schedule:
+        schedule_cursor = updates
 
     class Paused(Exception):
         pass
@@ -981,7 +1202,7 @@ def main() -> int:
         if args.async_loss and isinstance(loss_so_far, torch.Tensor):
             loss_so_far = loss_so_far.item()
         extra_state = {"updates": updates, "run_identity": run_identity} if run_identity is not None else {}
-        if chunk_paths:
+        if chunk_paths or psv_arg is not None or update_schedule or val_psv:
             extra_state.update(rng=chunked_cache.rng_state(device))
         if chunks is not None:
             extra_state['chunk_state'] = chunk_state
@@ -995,6 +1216,14 @@ def main() -> int:
             "best_val": best_val, "best_epoch": best_epoch, "init_val_loss": init_val_loss,
             "saved_at": time.time(),
         }, state_path)
+
+    def validate_chunk(index, count):
+        model.eval()
+        loss, preds = do_pass(val_idx, val_kpp, val_target, None, False, None, False)
+        metrics = dict(val_loss=loss, **val_metrics(preds), updates=count)
+        print(f'chunk_validation epoch={epoch} chunk={index+1} updates={count} val_loss={loss:.8g}', flush=True)
+        model.train()
+        return metrics
 
     last_ckpt = time.time()
     for epoch in range(start_epoch, args.epochs + 1):
@@ -1014,7 +1243,9 @@ def main() -> int:
                     chunks, args=args, epoch=epoch, model=model, optimizer=optimizer,
                     generator=generator, device=device, criterion=criterion, mirror_perm=mirror_perm,
                     run_batches=run_batches, checkpoint=checkpoint_chunk, paused=Paused, updates=updates,
-                    resume=resume.get('chunk_state') if resume is not None else None)
+                    resume=resume.get('chunk_state') if resume is not None else None,
+                    before_update=before_update, validate=validate_chunk if val_every else None,
+                    val_every=val_every)
             except Paused:
                 print(f"paused (stop file {args.stop_file}); resume with the same command + --resume", flush=True)
                 raise SystemExit(75)
@@ -1057,7 +1288,7 @@ def main() -> int:
                     canonical=args.canonical, shared=shared, wdl_target=train_wdl,
                     wdl_weight=args.wdl_weight, start_at=cursor, loss_so_far=loss_so_far,
                     on_batch=on_batch, row_weight=row_weight,
-                    async_loss=args.async_loss,
+                    async_loss=args.async_loss, before_update=before_update,
                     end_at=(min(len(order), cursor + (args.max_steps - updates) * args.batch_size)
                             if args.max_steps is not None else None),
                 ) if not kpp_zone else do_pass(train_idx, train_kpp, train_target, order, True, optimizer, True)
@@ -1150,6 +1381,8 @@ def main() -> int:
     }
     if args.hidden_dim2 is not None:  # Task 149: old configurations retain their shape.
         config["hidden_dim2"] = args.hidden_dim2
+    if stacks > 1:  # Task 269: export reads the stacks and checks the progress file against this hash.
+        config.update(stacks=stacks, progress=progress_path, progress_sha256=progress_sha256)
     with open(os.path.join(out_dir, "model_config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 
@@ -1168,6 +1401,13 @@ def main() -> int:
     }
     if chunks is not None:
         summary.update(n_train=sum(m.rows for m in chunks), chunks=run_identity['chunks'], chunk_order='fixed')
+    if val_psv:
+        summary['val_psv'] = val_psv
+    if val_every:
+        summary['val_every_chunks'] = val_every
+    if update_schedule:
+        summary.update(planned_updates=planned_updates, lr_schedule=args.lr_schedule,
+                       lr_warmup_updates=args.lr_warmup_updates, lr_decay_frac=args.lr_decay_frac)
     if run_identity is not None:
         summary.update(updates=updates, max_steps=args.max_steps, run_identity=run_identity)
     with open(os.path.join(out_dir, "history.json"), "w", encoding="utf-8") as f:

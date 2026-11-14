@@ -64,7 +64,7 @@ def chunk_targets(manifest, args):
 
 def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
                 criterion, mirror_perm, run_batches, checkpoint, paused,
-                updates, resume=None):
+                updates, resume=None, before_update=None, validate=None, val_every=0):
     """Train one epoch, releasing every resident chunk before loading the next.
 
     checkpoint(state, updates) uses train_nnue's atomic checkpoint writer. A state
@@ -92,6 +92,8 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
         if device == 'cuda':
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
+        if hasattr(manifests, 'prepare'):
+            manifests.prepare(index)
         indices = manifest.resident(device)
         target, result = chunk_targets(manifest, args)
         target = target.to(device)
@@ -100,6 +102,13 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
         keep = torch.from_numpy(np.flatnonzero(mask).astype(np.int64)) if not mask.all() else None
         if not mask.any():
             raise ValueError(f'chunk {index}: empty training mask')
+
+        if hasattr(manifests, 'release'):
+            cursor_before_load = saved.get('cursor', 0) if index == first else 0
+            remaining_updates = (manifest.rows-cursor_before_load + args.batch_size-1)//args.batch_size
+            ahead = args.max_steps is None or updates + remaining_updates < args.max_steps
+            # 10/26: also decode the next epoch's first chunk while the last one trains (the GPU waited ~1 min per epoch)
+            manifests.release(index, ahead=ahead, wrap=epoch < args.epochs)
 
         def order_for_chunk():
             order = torch.randperm(manifest.rows, generator=generator)
@@ -139,7 +148,7 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
             optimizer=optimizer, mirror_perm=mirror_perm, gen=generator, device=device,
             canonical=args.canonical, shared=True, wdl_target=wdl, wdl_weight=args.wdl_weight,
             start_at=cursor, loss_so_far=loss_so_far, on_batch=on_batch,
-            async_loss=args.async_loss, end_at=end)
+            async_loss=args.async_loss, end_at=end, before_update=before_update)
         entry = dict(chunk=index, rows=end, train_loss=loss)
         if device == 'cuda':
             torch.cuda.synchronize()
@@ -148,13 +157,16 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
             print(f'CUDA_CHUNK epoch={epoch} chunk={index + 1} '
                   f'allocated={entry["peak_allocated"]} reserved={entry["peak_reserved"]}', flush=True)
         print(f'epoch={epoch} chunk={index + 1}/{len(manifests)} rows={end} train_loss={loss:.8g}', flush=True)
+        chunks_seen = (epoch-1)*len(manifests) + index+1
+        if validate is not None and chunks_seen % val_every == 0:
+            entry['validation'] = validate(index, updates)
         completed.append(entry)
         partial = end < len(order) or index + 1 < len(manifests)
         del indices, target, result, wdl, order, keep, mask
         if device == 'cuda':
             torch.cuda.empty_cache()
         # Always publish a chunk boundary when checkpointing is enabled, even if
-        # the interval has not elapsed. Validation/scheduler have not run yet.
+        # the interval has not elapsed. Epoch-end validation/scheduler have not run yet.
         if args.checkpoint_minutes > 0 or args.resume or args.stop_file:
             checkpoint(progress(index + 1), updates)
             last_ckpt = time.time()
