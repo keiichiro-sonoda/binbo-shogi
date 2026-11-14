@@ -1,0 +1,55 @@
+# Task 263: tatara の学習の速さを手元の GPU (RTX 4060 Ti) で測る。
+# tatara の bench-pos の形式 (schema 1)。測る条件は tatara の standard-v1 と同じ
+# (バッチ 65,536, 200 バッチ x 5 superbatch, 1 つ目は温め, 2 回ずつ) で,
+# binbo の形 (HalfKP 512x2-8-96) の 2 つを足した。強さは測らない。
+schema_version = 1
+profile = "binbo-t263-main"
+runs = 2
+superbatches = 5
+warmup_superbatches = 1
+batches_per_superbatch = 200
+batch_size = 65536
+learning_rate = 0.000875
+score_drop_abs = 32000
+
+[[cases]]
+id = "simple-halfkp-fp32"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize"]
+architecture_args = ["--arch", "256x2-32-32", "--activation", "crelu", "--scale", "600"]
+
+[[cases]]
+id = "simple-halfkp-all-optim"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize", "--all-optim"]
+architecture_args = ["--arch", "256x2-32-32", "--activation", "crelu", "--scale", "600"]
+
+[[cases]]
+id = "s512-fp32"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize"]
+architecture_args = ["--arch", "512x2-8-96", "--activation", "crelu", "--scale", "600"]
+
+[[cases]]
+id = "s512-all-optim"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize", "--all-optim"]
+architecture_args = ["--arch", "512x2-8-96", "--activation", "crelu", "--scale", "600"]
+
+[[cases]]
+id = "layerstack-fp32"
+architecture = "layerstack"
+feature_set = "halfka-hm-merged"
+global_args = ["--ft-factorize"]
+architecture_args = ["--bucket-mode", "progresskpabs"]
+
+[[cases]]
+id = "layerstack-all-optim"
+architecture = "layerstack"
+feature_set = "halfka-hm-merged"
+global_args = ["--ft-factorize", "--all-optim"]
+architecture_args = ["--bucket-mode", "progresskpabs"]

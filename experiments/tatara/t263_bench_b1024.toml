@@ -1,0 +1,25 @@
+# Task 263: binbo の学習器と同じバッチ 1,024 での tatara の速さ。
+# バッチを小さくしたときに速さがどれだけ残るか (手で融合した計算の分か, 大きなバッチの分か) を分ける。
+schema_version = 1
+profile = "binbo-t263-b1024"
+runs = 2
+superbatches = 5
+warmup_superbatches = 1
+batches_per_superbatch = 2000
+batch_size = 1024
+learning_rate = 0.000875
+score_drop_abs = 32000
+
+[[cases]]
+id = "s512-fp32-b1024"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize"]
+architecture_args = ["--arch", "512x2-8-96", "--activation", "crelu", "--scale", "600"]
+
+[[cases]]
+id = "simple-halfkp-fp32-b1024"
+architecture = "simple"
+feature_set = "halfkp"
+global_args = ["--ft-factorize"]
+architecture_args = ["--arch", "256x2-32-32", "--activation", "crelu", "--scale", "600"]
