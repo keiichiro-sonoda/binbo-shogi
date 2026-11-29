@@ -7,7 +7,7 @@
 # ~/binbo-shogi-data (persistent, outside any git repo). KP caches may stay in
 # /tmp (regenerable in minutes via trainer/prepare_data).
 
-DATA_ROOT="${DATA_ROOT:-$HOME/binbo-shogi-data}"
+export DATA_ROOT="${DATA_ROOT:-$HOME/binbo-shogi-data}"   # exported: jobs started through scripts/job_queue.sh read it
 
 # Teacher engine (Gikou v2.0.2) — binary + params live together (engine cwd = dir).
 export GIKOU="$DATA_ROOT/engines/gikou/gikou"

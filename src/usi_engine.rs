@@ -123,7 +123,18 @@ impl UsiEngine {
     }
 
     /// `usinewgame` to clear per-game state (TT, etc.) between games.
+    /// Note: YaneuraOu ignores `usinewgame` and clears its TT and histories only on `isready`, so with this call the
+    /// state carries over between the games of one process; see `new_game_fresh`.
     pub fn new_game(&mut self) -> Result<(), UsiError> {
+        self.send_line("usinewgame")
+    }
+
+    /// `isready` (waiting for `readyok`) then `usinewgame`, as a GUI does before every game: YaneuraOu clears its TT
+    /// and histories on `isready`, so each game starts from the same state as in a tournament.
+    pub fn new_game_fresh(&mut self) -> Result<(), UsiError> {
+        let timeout = self.options.handshake_timeout;
+        self.send_line("isready")?;
+        self.recv_until("readyok", timeout)?;
         self.send_line("usinewgame")
     }
 

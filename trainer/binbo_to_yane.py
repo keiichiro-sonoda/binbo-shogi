@@ -22,6 +22,7 @@ non-tied eval fails loudly rather than silently writing a corrupted slot.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 import numpy as np
 
@@ -32,7 +33,10 @@ from trainer.quant_format import read_header
 
 
 def parse_bnnq(path: str) -> dict:
-    """Task 149: parse legacy BNNQ or BNQ2 (Rust supports the legacy format)."""
+    """Task 149: parse legacy BNNQ or BNQ2 (Rust supports the legacy format).
+
+    Task 269: a stacked file (BNQ3, ``stacks`` > 1) has no top-level w0..b2: its later layers are
+    ``layers[k]`` (one dict of w0..b2 per stack) and ``progress`` holds the progress file's bytes."""
     with open(path, "rb") as f:
         buf = f.read()
     meta, o = read_header(buf)  # Task 149: legacy BNNQ or explicit BNQ2.
@@ -46,15 +50,15 @@ def parse_bnnq(path: str) -> dict:
 
     emb = take(total * fd, "<i2", 2)
     ft_bias = take(fd, "<i2", 2)
-    w0 = take(hidden * 2 * fd, "<i1", 1)
-    b0 = take(hidden, "<i4", 4)
-    w1 = take(hidden2 * hidden, "<i1", 1)
-    b1 = take(hidden2, "<i4", 4)
-    w2 = take(hidden2, "<i1", 1)
-    b2 = take(1, "<i4", 4)
+    layers = [dict(w0=take(hidden * 2 * fd, "<i1", 1), b0=take(hidden, "<i4", 4),
+                   w1=take(hidden2 * hidden, "<i1", 1), b1=take(hidden2, "<i4", 4),
+                   w2=take(hidden2, "<i1", 1), b2=take(1, "<i4", 4)) for _ in range(meta["stacks"])]
+    progress = buf[o:o + meta["progress_bytes"]]
+    o += meta["progress_bytes"]
     assert o == len(buf), f"BNNQ byte accounting off: {o} != {len(buf)}"
-    return {**meta, "emb": emb, "ft_bias": ft_bias,
-            "w0": w0, "b0": b0, "w1": w1, "b1": b1, "w2": w2, "b2": b2}
+    if meta["stacks"] == 1:
+        return {**meta, "emb": emb, "ft_bias": ft_bias, **layers[0]}
+    return {**meta, "emb": emb, "ft_bias": ft_bias, "layers": layers, "progress": progress}
 
 
 def build_collapse_map(vm: bool = False) -> np.ndarray:
@@ -120,37 +124,49 @@ def bnnq_to_yane(bnnq: dict, template: dict) -> dict:
         "ft_hash": template["ft_hash"], "net_hash": template["net_hash"],
         "ft_bias": bnnq["ft_bias"].astype(np.int16),
         "ft_w": yane_ftw2d.reshape(-1).astype(np.int16),
-        "layers": [],
     }
 
     # Affine layers: pad binbo [out, in_real] to YaneuraOu [out, pin] (zero columns past
     # in_real) and flatten; biases copy directly.
-    bnnq_w = [bnnq["w0"].reshape(hidden, 2 * fd), bnnq["w1"].reshape(hidden2, hidden),
-              bnnq["w2"].reshape(1, hidden2)]
-    bnnq_b = [bnnq["b0"], bnnq["b1"], bnnq["b2"]]
-    for k, tL in enumerate(template["layers"]):
-        out, in_real, pin = tL["out"], tL["in_real"], tL["pin"]
-        w = bnnq_w[k]
-        if w.shape != (out, in_real):
-            raise ValueError(f"affine{k}: BNNQ {w.shape} != YaneuraOu (out,in_real)=({out},{in_real})")
-        wp = np.zeros((out, pin), dtype=np.int8)
-        wp[:, :in_real] = w.astype(np.int8)
-        p["layers"].append({
-            "out": out, "in_real": in_real, "pin": pin,
-            "bias": bnnq_b[k].astype(np.int32),
-            "weight": wp.reshape(-1).astype(np.int8),
-        })
+    def network(q: dict) -> list:
+        bnnq_w = [q["w0"].reshape(hidden, 2 * fd), q["w1"].reshape(hidden2, hidden),
+                  q["w2"].reshape(1, hidden2)]
+        bnnq_b = [q["b0"], q["b1"], q["b2"]]
+        layers = []
+        for k, tL in enumerate(template["layers"]):
+            out, in_real, pin = tL["out"], tL["in_real"], tL["pin"]
+            w = bnnq_w[k]
+            if w.shape != (out, in_real):
+                raise ValueError(f"affine{k}: BNNQ {w.shape} != YaneuraOu (out,in_real)=({out},{in_real})")
+            wp = np.zeros((out, pin), dtype=np.int8)
+            wp[:, :in_real] = w.astype(np.int8)
+            layers.append({
+                "out": out, "in_real": in_real, "pin": pin,
+                "bias": bnnq_b[k].astype(np.int32),
+                "weight": wp.reshape(-1).astype(np.int8),
+            })
+        return layers
+
+    if bnnq["stacks"] == 1:
+        p["layers"] = network(bnnq)
+    else:   # Task 269: one Network block per stack (yane_nnue.write); no "layers", so nothing takes it for a single net
+        p["stacks"] = [network(q) for q in bnnq["layers"]]
     return p
 
 
 def write_nn_bin(from_bnnq: str, template_nn: str | None, out_path: str) -> dict:
+    """Task 269: a stacked BNNQ also puts its progress file next to nn.bin as ``progress.bin``
+    (the engine reads both from the eval directory)."""
     bnnq = parse_bnnq(from_bnnq)
     # Task 149: no learned template is needed; layer headers determine the layout.
     template = (yn.parse(template_nn) if template_nn else yn.halfkp_architecture(
         bnnq["fd"], bnnq["hidden"], bnnq["hidden2"], sparse=True))
     p = bnnq_to_yane(bnnq, template)
     n = yn.write(out_path, p)
-    return {"bytes": n, "fd": bnnq["fd"], "hidden": bnnq["hidden"], "hidden2": bnnq["hidden2"]}
+    if bnnq["stacks"] > 1:
+        Path(out_path).with_name("progress.bin").write_bytes(bnnq["progress"])
+    return {"bytes": n, "fd": bnnq["fd"], "hidden": bnnq["hidden"], "hidden2": bnnq["hidden2"],
+            "stacks": bnnq["stacks"]}
 
 
 def main() -> int:
@@ -161,7 +177,8 @@ def main() -> int:
     args = ap.parse_args()
     info = write_nn_bin(args.from_bnnq, args.template, args.out)
     print(f"binbo_to_yane: wrote {info['bytes']} B -> {args.out} "
-          f"(fd={info['fd']} hidden={info['hidden']}/{info['hidden2']}, template={args.template})")
+          f"(fd={info['fd']} hidden={info['hidden']}/{info['hidden2']}, template={args.template})"
+          + (f" stacks={info['stacks']} + progress.bin" if info["stacks"] > 1 else ""))
     print("binbo_to_yane=ok")
     return 0
 

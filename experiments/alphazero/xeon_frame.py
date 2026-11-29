@@ -99,6 +99,9 @@ def run_remote(eval_names, chunks, parallel, tag):
         if not todo:
             print(f"XEON_FRAME {tag}: nothing to play", flush=True)
             return
+        if len(todo) < parallel:   # a chunk is one process playing its games in order (Task 221 measured 16, not 44)
+            print(f"XEON_FRAME {tag}: WARNING only {len(todo)} chunks, so at most {len(todo)} games at once "
+                  f"(parallel {parallel})", flush=True)
         for name in eval_names:
             subprocess.run(["rsync", "-a", "--relative", f"{data}/./eval_dirs/{name}", f"{HOST}:{REMOTE}/"], check=True)
         head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True,

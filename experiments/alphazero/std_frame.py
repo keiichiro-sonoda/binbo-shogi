@@ -25,7 +25,8 @@ import t106_filter as t106  # noqa: E402
 from t103_absolute import paired_series_delta  # noqa: E402
 
 NODES = 100_000
-ANCHORS = {"tanuki": 40_000, "aoba": 14_000}   # Task 186 (2026-10-24); reference eval task184_S_MR (scores 0.620 / 0.596)
+ANCHORS = {"tanuki": 56_000, "aoba": 20_000}   # Task 203b (2026-10-27); reference eval task202_D16_new (0.632 / 0.666)
+ANCHORS_TASK186 = {"tanuki": 40_000, "aoba": 14_000}   # 2026-10-24 .. 10-27; games stay under their own names
 ANCHORS_TASK127 = {"tanuki": 20_000, "aoba": 10_000}   # 2026-10-10 .. 10-24; games stay under their own names
 OLD_ANCHORS = {"tanuki": 10_000, "aoba": 5_000}   # Task 108 yardstick (Tasks 108-126)
 SEEDS = tuple(20272001 + i for i in range(8))
@@ -48,7 +49,7 @@ SEED_SETS = {f"s{b // 1000 % 1000}": tuple(b + 100 * i for i in range(8)) for b 
 # Task 151 (2026-10-21, author's decision): つようら王11micro (MIT, SFNN ka2 + progress8, another lineage than
 # tanuki-) is used ONLY for adoption confirmation, not in the routine 3-set frame (it would add ~50% game time).
 # Calibrated: the adopted task142 @100k scores 0.673 against micro @11,000 nodes (reports/task151_tsuyou_ladder.md).
-CONFIRM_ANCHORS = {"micro": 15_500}   # Task 186 (2026-10-24, task184_S_MR scores 0.618); Task 151's 11_000 before
+CONFIRM_ANCHORS = {"micro": 22_000}   # Task 203b (2026-10-27, task202_D16_new 0.620); 15_500 (Task 186), 11_000 before
 
 
 def spaced_set(base):

@@ -1,0 +1,12 @@
+unit6 dev: rank corr +0.751 (n=30000), partial vs eval +0.748, eval alone +0.080
+unit6 test: rank corr +0.755 (n=50000), partial vs eval +0.753, eval alone +0.068
+unit7 dev: rank corr +0.797 (n=30000), partial vs eval +0.796, eval alone +0.089
+unit7 test: rank corr +0.797 (n=50000), partial vs eval +0.795, eval alone +0.090
+unit8 dev: rank corr +0.910 (n=30000), partial vs eval +0.908, eval alone -0.030
+unit8 test: rank corr +0.910 (n=50000), partial vs eval +0.908, eval alone -0.028
+unit9 dev: rank corr +0.796 (n=30000), partial vs eval +0.790, eval alone +0.137
+unit9 test: rank corr +0.800 (n=50000), partial vs eval +0.794, eval alone +0.135
+unit10 dev: rank corr +0.854 (n=30000), partial vs eval +0.848, eval alone -0.066
+unit10 test: rank corr +0.853 (n=50000), partial vs eval +0.848, eval alone -0.067
+unit11 dev: rank corr +0.739 (n=30000), partial vs eval +0.736, eval alone +0.124
+unit11 test: rank corr +0.742 (n=50000), partial vs eval +0.739, eval alone +0.122

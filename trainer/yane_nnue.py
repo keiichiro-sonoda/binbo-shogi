@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plain HalfKP nn.bin reader/writer: 256x2-32-32 and 512x2-8-96 (Task 149).
+"""Plain HalfKP nn.bin reader/writer: 256x2-32-32, 512x2-8-96 (Task 149) and 256x2-8-96 (Task 225).
 
 This is the serialization half of the binbo<->YaneuraOu eval bridge. It does NOT
 interpret the HalfKP feature numbering (that is the remap in ``yane_index_map.py``);
@@ -27,6 +27,9 @@ byte accounting against the 64,217,066 B tanuki- eval). The spec is
     affine 512->32 : i32 bias[32]  i8 weight[32 * 512]   (plain, out-major, padded)
     affine  32->32 : i32 bias[32]  i8 weight[32 * 32]
     affine  32-> 1 : i32 bias[1]   i8 weight[1  * 32]
+  Task 269 (progress stacks): the same header and FeatureTransformer, then the Network
+  component once per stack (each with its net_hash). ``parse`` tells the number from the
+  file size and returns ``stacks`` instead of ``layers`` when there is more than one.
 
 The engine stores affine weights internally scrambled (``GetWeightIndex``) on
 SSSE3/AVX2, but the FILE is plain order (it descrambles on read); so we read/write
@@ -48,6 +51,8 @@ SQ_NB = 81
 KIN = SQ_NB * FE_END         # 125388 = HalfKP kInputDimensions
 # (out, in_real) for the three affine layers, input-to-output order.
 AFFINE = [(32, 512), (32, 32), (1, 32)]
+# (fd, h1, h2) with an engine build to check them against (Task 149: 512x2-8-96; Task 225: 256x2-8-96)
+SUPPORTED = ((256, 32, 32), (512, 8, 96), (256, 8, 96))
 
 
 def _pad(n: int) -> int:
@@ -60,7 +65,7 @@ def halfkp_architecture(fd=256, h1=32, h2=32, sparse=False):
     SparseInput and dense affine share the hash and file layout. The generated
     512x2_8_96 header uses SparseInput for its first affine.
     """
-    if (fd, h1, h2) not in ((256, 32, 32), (512, 8, 96)):
+    if (fd, h1, h2) not in SUPPORTED:
         raise ValueError(f"unsupported HalfKP architecture: {(fd, h1, h2)}")
     mask = 0xffffffff
     ft_hash = 0x5D69D5B8 ^ (2 * fd)
@@ -87,7 +92,7 @@ def architecture_from_string(arch):
         fd = int(match[1])
         for h1, h2 in ((32, 32), (8, 96)):
             for sparse in (False, True):
-                if (fd, h1, h2) not in ((256, 32, 32), (512, 8, 96)):
+                if (fd, h1, h2) not in SUPPORTED:
                     continue
                 p = halfkp_architecture(fd, h1, h2, sparse)
                 if p["arch"] == arch:
@@ -111,26 +116,41 @@ def parse(path: str) -> dict:
     o += fd * 2
     ft_w = np.frombuffer(buf, "<i2", fd * KIN, o).copy()  # flat
     o += fd * KIN * 2
-    (net_hash,) = struct.unpack_from("<I", buf, o)
-    o += 4
-    if (version, khash, ft_hash, net_hash) != tuple(spec[k] for k in
-                                                  ("version", "khash", "ft_hash", "net_hash")):
-        raise ValueError("nn.bin architecture hash/version mismatch")
-    layers = []
-    for layer in spec["layers"]:
-        out, in_real = layer["out"], layer["in_real"]
-        pin = _pad(in_real)
-        b = np.frombuffer(buf, "<i4", out, o).copy()
-        o += out * 4
-        w = np.frombuffer(buf, "<i1", out * pin, o).copy()  # flat, out-major padded
-        o += out * pin
-        layers.append({"bias": b, "weight": w, "out": out, "in_real": in_real, "pin": pin})
+    # Task 269: the Network component may repeat (one block per stack, each with its own net_hash, as the
+    # engine reads kLayerStacks of them). The header does not say how many: the rest of the file must be a
+    # whole number of blocks. A stacked file has "stacks" (a list of layer lists) and NO "layers", so code
+    # written for one network fails on it instead of quietly using the first stack.
+    block = network_block_bytes(spec)
+    n_stacks, extra = divmod(len(buf) - o, block)
+    assert n_stacks >= 1 and extra == 0, f"byte accounting off: {len(buf) - o} B left for {block} B networks"
+    stacks = []
+    for _ in range(n_stacks):
+        (net_hash,) = struct.unpack_from("<I", buf, o)
+        o += 4
+        if (version, khash, ft_hash, net_hash) != tuple(spec[k] for k in
+                                                      ("version", "khash", "ft_hash", "net_hash")):
+            raise ValueError("nn.bin architecture hash/version mismatch")
+        layers = []
+        for layer in spec["layers"]:
+            out, in_real = layer["out"], layer["in_real"]
+            pin = _pad(in_real)
+            b = np.frombuffer(buf, "<i4", out, o).copy()
+            o += out * 4
+            w = np.frombuffer(buf, "<i1", out * pin, o).copy()  # flat, out-major padded
+            o += out * pin
+            layers.append({"bias": b, "weight": w, "out": out, "in_real": in_real, "pin": pin})
+        stacks.append(layers)
     assert o == len(buf), f"byte accounting off: consumed {o} != file {len(buf)}"
     return {
         "version": version, "khash": khash, "arch": arch, "fd": fd,
         "ft_hash": ft_hash, "ft_bias": ft_bias, "ft_w": ft_w,
-        "net_hash": net_hash, "layers": layers,
+        "net_hash": net_hash, **({"layers": stacks[0]} if n_stacks == 1 else {"stacks": stacks}),
     }
+
+
+def network_block_bytes(spec: dict) -> int:
+    """Bytes of one Network component: u32 hash + every affine's i32 biases and padded i8 weights."""
+    return 4 + sum(L["out"] * 4 + L["out"] * L["pin"] for L in spec["layers"])
 
 
 def write(path: str, p: dict) -> int:
@@ -140,10 +160,11 @@ def write(path: str, p: dict) -> int:
     out += struct.pack("<I", p["ft_hash"])
     out += p["ft_bias"].astype("<i2").tobytes()
     out += p["ft_w"].astype("<i2").tobytes()
-    out += struct.pack("<I", p["net_hash"])
-    for L in p["layers"]:
-        out += L["bias"].astype("<i4").tobytes()
-        out += L["weight"].astype("<i1").tobytes()
+    for layers in p["stacks"] if "stacks" in p else [p["layers"]]:   # Task 269: one Network block per stack
+        out += struct.pack("<I", p["net_hash"])
+        for L in layers:
+            out += L["bias"].astype("<i4").tobytes()
+            out += L["weight"].astype("<i1").tobytes()
     with open(path, "wb") as f:
         f.write(out)
     return len(out)
@@ -168,10 +189,11 @@ def main() -> int:
     print(f"ft_hash=0x{p['ft_hash']:08X} net_hash=0x{p['net_hash']:08X}")
     print(f"ft_bias{p['ft_bias'].shape} ft_w(flat)={p['ft_w'].size} "
           f"range=[{p['ft_w'].min()},{p['ft_w'].max()}]")
-    for i, L in enumerate(p["layers"]):
-        print(f"  affine{i} out={L['out']} in={L['in_real']} pin={L['pin']} "
-              f"bias_range=[{L['bias'].min()},{L['bias'].max()}] "
-              f"w_range=[{L['weight'].min()},{L['weight'].max()}]")
+    for k, layers in enumerate(p["stacks"] if "stacks" in p else [p["layers"]]):
+        for i, L in enumerate(layers):
+            print(f"  {f'stack{k} ' if 'stacks' in p else ''}affine{i} out={L['out']} in={L['in_real']} pin={L['pin']} "
+                  f"bias_range=[{L['bias'].min()},{L['bias'].max()}] "
+                  f"w_range=[{L['weight'].min()},{L['weight'].max()}]")
     if len(sys.argv) >= 3:
         dst = sys.argv[2]
         n = write(dst, p)
