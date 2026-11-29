@@ -7,7 +7,7 @@
 #   Q/running/               今流しているジョブ (1 本)
 #   Q/done/NNN_<tag>.sh.rc   終わったジョブと終了コード, ログは $LOGS_DIR/q_<名前>_<tag>_<時刻>.log
 #   Q/STOP                   置くと, 今のジョブが終わったところで止まる (今のジョブは止めない)
-# 待ち合わせは done/ の .rc ファイルで (プロセス名で待たない, AGENTS.md)。
+# 待ち合わせは done/ の .rc ファイルで (プロセス名で待たない)。
 #
 # 使い方:  scripts/detached.sh q_main scripts/job_queue.sh main
 set -euo pipefail
