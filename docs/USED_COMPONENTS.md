@@ -73,6 +73,8 @@
 
 どちらもこのリポジトリには同梱しない。どちらで学習した評価関数も採用していない (binbo の学習器の土台に負けた)。
 
+**考え方を参考にしたもの**: 後ろの層を進行度で分ける案 (Task 269, `trainer/progress.py`, `trainer/fit_progress.py`) の進行度の形 (玉の位置 × 駒の位置と持ち駒の組ごとの係数を足して sigmoid に通す) は, tatara の進行度と, その元になった nodchip 氏の記事 (https://nodchip.hatenablog.com/entry/2026/02/04/000000) の考え方にならった。コードは写しておらず, 実装とファイルの形式は自作。この案も採用していない (`reports/task269_progress_buckets.md`)。
+
 ### 2.2 動作確認用 smoke eval(**大会では封印**)
 | 項目 | 内容 |
 |---|---|
