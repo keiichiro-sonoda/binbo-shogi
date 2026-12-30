@@ -19,7 +19,7 @@ import torch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / 'experiments/alphazero')]
-from trainer import kp, psv_stream, train_nnue as trainer
+from trainer import chunked_cache, kp, psv_stream, train_nnue as trainer
 from trainer.compact_cache import decode_chunk
 from trainer.multi_cache import FORMAT_MULTI
 from trainer.update_lr import learning_rate
@@ -232,6 +232,54 @@ class PSVTest(unittest.TestCase):
         self.ok(capped, common)
         self.assert_training_equal(full, capped)
 
+    def test_chunk_ahead_is_the_same_training(self):
+        """Task 276 (--chunk-ahead): the next chunk is staged on a helper thread; weights, history, resume after a
+        crash, a mid-chunk stop and the update cap are those of the plain run."""
+        for extra in (['--val-psv', self.val_psv, '--val-every-chunks', '1'],
+                      ['--max-steps', '5', '--lr-schedule', 'wsd'], ['--psv-max-abs-cp', '2000'],
+                      ['--objective', 'wdl', '--wdl-lambda', '.7', '--epochs', '3']):
+            with self.subTest(extra=extra):
+                tag = '-'.join(x.strip('-') for x in extra[:2]).replace('/', '_')[-40:]
+                a, b = self.root / f'plain-{tag}', self.root / f'ahead-{tag}'
+                self.ok(a, ['--psv-chunks', self.spec, '--resume', *extra])
+                staged0, used = chunked_cache._stage_chunk, []
+                def staged(manifests, index, *rest):
+                    used.append(index)
+                    return staged0(manifests, index, *rest)
+                with patch.object(chunked_cache, "_stage_chunk", staged):
+                    self.ok(b, ['--psv-chunks', self.spec, '--resume', '--chunk-ahead', *extra])
+                self.assert_training_equal(a, b)
+                self.assertTrue(used if extra[0] != '--max-steps' else True)
+                self.assertEqual(list((self.root / 'work/stream_scratch').iterdir()), [])
+                if extra[0] == '--objective':
+                    self.assertEqual(used, [1, 0, 1, 0, 1])      # every chunk after the first, across the epochs
+        common = ['--psv-chunks', self.spec, '--val-psv', self.val_psv, '--resume', '--checkpoint-minutes', '10000',
+                  '--max-steps', '12', '--lr-schedule', 'wsd', '--val-every-chunks', '1']
+        full = self.root / 'ahead-full'
+        self.ok(full, common)
+        for crash in (2, 5, 8, 11):
+            resumed = self.root / f'ahead-resumed{crash}'
+            step0, count = torch.optim.Adam.step, 0
+            def step(opt, *a, **kw):
+                nonlocal count
+                count += 1
+                if count == crash:
+                    raise SystemExit(76)
+                return step0(opt, *a, **kw)
+            with patch.object(torch.optim.Adam, 'step', step):
+                code, log = self.invoke(resumed, [*common, '--chunk-ahead'])
+            self.assertEqual(code, 76, log)
+            self.ok(resumed, [*common, '--chunk-ahead'])
+            self.assert_training_equal(full, resumed)
+            self.assertEqual(list((self.root / 'work/stream_scratch').iterdir()), [])
+        stop, resumed = self.root / 'ahead-stop', self.root / 'ahead-stopped'
+        stop.touch()
+        code, log = self.invoke(resumed, [*common, '--chunk-ahead', '--stop-file', stop])
+        self.assertEqual(code, 75, log)
+        stop.unlink()
+        self.ok(resumed, [*common, '--chunk-ahead'])
+        self.assert_training_equal(full, resumed)
+
     def test_standalone_one_chunk_defaults_and_validation_replacement(self):
         first = self.root / 'first.bin'; self.raw[:7].tofile(first)
         out = self.root / 'standalone'
@@ -381,6 +429,117 @@ class PSVTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'decoder failed'):
             self.invoke(self.root / 'fail', ['--psv-chunks', bad])
         self.assertEqual(list((self.root / 'work/stream_scratch').iterdir()), [])
+
+    def test_block_stamps_same_training_resume_and_stop_on_change(self):
+        """12/14: with a block list, no whole-file read of the data, the same bits and run identity, resume across
+        the two ways, and a changed byte stops training when its range is decoded."""
+        from trainer import psv_block_stamp
+        stamps = self.root / 'all.blocks.json'
+        psv_block_stamp.make(self.psv, stamps, block_bytes=80)   # 2 rows a block: row 7 is in both chunks' blocks
+        common = ['--psv-chunks', self.spec, '--val-psv', self.val_psv, '--resume', '--checkpoint-minutes', '10000',
+                  '--max-steps', '12', '--val-every-chunks', '1']
+        plain, blocked = self.root / 'plain', self.root / 'blocked'
+        self.ok(plain, common)
+        whole = psv_stream.file_stamp
+        def only_small(path):   # the data file (also the validation file here) must not be read whole
+            if Path(path).resolve() == self.psv.resolve():
+                raise AssertionError('whole-file read of the PSV data')
+            return whole(path)
+        from trainer import multi_cache
+        with patch.object(psv_stream, 'file_stamp', only_small), patch.object(multi_cache, 'file_stamp', only_small):
+            log = self.ok(blocked, [*common, '--psv-block-stamps', str(stamps)])
+        self.assertEqual(log.count('psv_blocks_ok'), 1 + 2 * 2, log)   # validation once, 2 chunks x 2 epochs
+        # each decoded range: the decoder's line and the check's are one line
+        self.assertEqual(sum(1 for x in log.splitlines() if x.startswith('psv_compact') and 'psv_blocks_ok' in x), 5)
+        self.assertEqual(sum(1 for x in log.splitlines() if x.startswith('psv_compact')), 5, log)
+        self.assertIn('check=per-range blocks', log)
+        h1, h2 = self.history(plain), self.history(blocked)
+        self.assertEqual(h2.pop('psv_block_stamps')[0]['blocks'], 9)
+        for h in (h1, h2):
+            h['run_identity'].pop('out')
+        self.assertEqual(h1, h2)   # run identity (with the file's sha256) included
+        for name in ('nnue_final.pt', 'nnue_best.pt'):
+            self.assertEqual((plain / name).read_bytes(), (blocked / name).read_bytes(), name)
+        # --chunk-ahead (the stage thread decodes): the same checks and bits (augment-mirror is in every run here)
+        ahead = self.root / 'ahead'
+        with patch.object(psv_stream, 'file_stamp', only_small):
+            log = self.ok(ahead, [*common, '--chunk-ahead', '--psv-block-stamps', str(stamps)])
+        self.assertEqual(log.count('psv_blocks_ok'), 1 + 2 * 2, log)
+        for name in ('nnue_final.pt', 'nnue_best.pt'):
+            self.assertEqual((plain / name).read_bytes(), (ahead / name).read_bytes(), name)
+        # a run started one way resumes the other way (both directions; the same bits); with lists, the resume
+        # reads no data file whole either
+        step0 = torch.optim.Adam.step
+        for first, then in (([], ['--psv-block-stamps', str(stamps)]), (['--psv-block-stamps', str(stamps)], [])):
+            with self.subTest(first=first):
+                mixed, count = self.root / f'mixed{len(first)}', 0
+                def step(opt, *a, **kw):
+                    nonlocal count
+                    count += 1
+                    if count == 7:
+                        raise SystemExit(76)
+                    return step0(opt, *a, **kw)
+                with patch.object(torch.optim.Adam, 'step', step):
+                    code, log = self.invoke(mixed, [*common, *first])
+                self.assertEqual(code, 76, log)
+                with patch.object(psv_stream, 'file_stamp', only_small if then else whole):
+                    log = self.ok(mixed, [*common, *then])
+                self.assertIn('resume=', log)
+                for name in ('nnue_final.pt', 'nnue_best.pt'):
+                    self.assertEqual((plain / name).read_bytes(), (mixed / name).read_bytes(), name)
+        # a list for a file that is not used, and a list without --psv-chunks/--val-psv, are refused
+        other = self.root / 'other.bin'
+        other.write_bytes(self.psv.read_bytes())
+        psv_block_stamp.make(other, self.root / 'other.json')
+        with self.assertRaisesRegex(ValueError, 'not in --psv-chunks'):
+            self.invoke(self.root / 'unused', ['--psv-chunks', self.spec, '--val-psv', self.val_psv,
+                                               '--psv-block-stamps', str(self.root / 'other.json')])
+        code, log = self.invoke(self.root / 'nopsv', ['--psv-block-stamps', str(stamps)])
+        self.assertEqual(code, 2, log)
+        original = self.psv.read_bytes()
+        # a byte of chunk 0 (row 2, block 1) changed after epoch 1 decoded it, before epoch 2 decodes it again
+        # (in the release of chunk 1, when no decode runs): epoch 2 stops on the blocks
+        release0, done = psv_stream.Stream.release, []
+        def corrupt(stream, index, *a, **kw):
+            if index == 1 and not done:
+                done.append(index)
+                with self.psv.open('r+b') as f:
+                    f.seek(2 * 40 + 5)
+                    f.write(bytes([original[2 * 40 + 5] ^ 1]))
+            return release0(stream, index, *a, **kw)
+        with patch.object(psv_stream.Stream, 'release', corrupt):
+            with self.assertRaisesRegex(ValueError, 'block 1 .*differs from the block list'):
+                self.invoke(self.root / 'during', [*common, '--psv-block-stamps', str(stamps)])
+        self.assertEqual(done, [1])
+        self.assertFalse((self.root / 'during' / 'nnue_final.pt').exists())
+        # one changed byte in the validation rows (row 16, block 8): stops at start, before any training
+        raw = bytearray(original)
+        raw[16 * 40 + 5] ^= 1
+        self.psv.write_bytes(bytes(raw))
+        with self.assertRaisesRegex(ValueError, 'block 8 .*differs from the block list'):
+            self.invoke(self.root / 'val-changed', [*common, '--psv-block-stamps', str(stamps)])
+        self.assertFalse((self.root / 'val-changed' / 'train_state.pt').exists())
+        # one changed byte in row 10 (chunk 1, block 5): validation and chunk 0 pass, chunk 1 stops before decoding
+        raw = bytearray(original)
+        raw[10 * 40 + 5] ^= 1
+        self.psv.write_bytes(bytes(raw))
+        popen = subprocess.Popen
+        for extra in ([], ['--chunk-ahead']):
+            with self.subTest(extra=extra):
+                calls = []
+                def spy(args, *a, **kw):
+                    calls.append(list(map(str, args)))
+                    return popen(args, *a, **kw)
+                with patch.object(psv_stream.subprocess, 'Popen', spy):
+                    with self.assertRaisesRegex(ValueError, 'block 5 .*differs from the block list'):
+                        self.invoke(self.root / f'changed{len(extra)}', ['--psv-chunks', self.spec, '--val-psv',
+                                    self.val_psv, '--psv-block-stamps', str(stamps), *extra])
+                los = [c[c.index('--lo') + 1] for c in calls]
+                self.assertEqual(sorted(los), ['0', '15'], calls)   # the changed range never reached the decoder
+                self.assertFalse((self.root / f'changed{len(extra)}' / 'nnue_final.pt').exists())
+                self.assertEqual(list((self.root / 'work/stream_scratch').iterdir()), [])
+        # the old way sees the change too, at start (in the run identity)
+        self.assertNotEqual(whole(self.psv)['sha256'], h1['run_identity']['chunks'][0]['source']['sha256'])
 
 
 class ScheduleTest(unittest.TestCase):

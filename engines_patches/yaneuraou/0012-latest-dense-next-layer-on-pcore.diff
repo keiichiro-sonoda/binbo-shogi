@@ -1,0 +1,121 @@
+# binbo-shogi 2026-12-24: the dense SFNN fc_0 on P-cores (part (2) of 0009) ported to upstream YaneuraOu 6a8dc2bd18b89c38cea8b3f7c938d4a6d9668632
+# (10.00beta, 2026-12-22). GPL-3.0. Applies to the UNMODIFIED source/ of that commit: cd x && patch -p2 < this file.
+# Off unless compiled with -DBINBO_DENSE. binbo_cpu.h is the same file as in 0009. Result-identical (int32 wrapping sums).
+diff -ruN a/x/source/binbo_cpu.h b/x/source/binbo_cpu.h
+--- a/x/source/binbo_cpu.h
++++ b/x/source/binbo_cpu.h
+@@ -0,0 +1,62 @@
++// binbo: which kernel to use on a hybrid CPU (Linux: P-cores vs E-cores). Part of a modified YaneuraOu (GPL-3.0).
++// Both kernels give the same bits; only the speed differs (measured on an i7-14700KF: the dense next layer is faster on
++// P-cores and slower on E-cores). The answer is refreshed every 1024 calls per thread from sched_getcpu().
++#pragma once
++#include <cstdint>
++#if defined(__linux__)
++#include <sched.h>
++#include <fstream>
++#include <string>
++#endif
++namespace BinboCpu {
++#if defined(__linux__)
++// bit per logical CPU listed in /sys/devices/cpu_atom/cpus (E-cores); empty on non-hybrid machines
++inline const std::uint64_t* atom_mask() {
++    static std::uint64_t m[16] = {};
++    static const bool init = [] {
++        std::ifstream f("/sys/devices/cpu_atom/cpus");
++        std::string   s;
++        if (!(f >> s)) return true;
++        std::size_t p = 0;
++        while (p < s.size()) {
++            std::size_t q = s.find(',', p);
++            if (q == std::string::npos) q = s.size();
++            const std::string r = s.substr(p, q - p);
++            // digits only (no std::stoi: the engine is built without exceptions); a malformed list gives an empty mask
++            auto num = [](const std::string& t, int& v) {
++                if (t.empty() || t.size() > 6) return false;
++                v = 0;
++                for (char ch : t) { if (ch < '0' || ch > '9') return false; v = v * 10 + (ch - '0'); }
++                return true;
++            };
++            const std::size_t d = r.find('-');
++            int a = 0, b = 0;
++            if (!num(r.substr(0, d), a) || !num(d == std::string::npos ? r.substr(0, d) : r.substr(d + 1), b)) {
++                for (auto& w : m) w = 0;
++                return true;
++            }
++            for (int c = a; c <= b && c < 1024; ++c) if (c >= 0) m[c >> 6] |= std::uint64_t(1) << (c & 63);
++            p = q + 1;
++        }
++        return true;
++    }();
++    (void)init;
++    return m;
++}
++#endif
++inline bool use_dense() {
++#if defined(BINBO_DENSE_FORCE)
++    return BINBO_DENSE_FORCE;
++#elif defined(__linux__)
++    thread_local unsigned n = 0;
++    thread_local bool     dense = true;
++    if ((n++ & 1023) == 0) {
++        const int c = sched_getcpu();
++        dense = !(c >= 0 && c < 1024 && ((atom_mask()[c >> 6] >> (c & 63)) & 1));
++    }
++    return dense;
++#else
++    return true;
++#endif
++}
++}
+diff -ruN a/x/source/nnue/layers/affine_transform_sparse_input.h b/x/source/nnue/layers/affine_transform_sparse_input.h
+--- a/x/source/nnue/layers/affine_transform_sparse_input.h
++++ b/x/source/nnue/layers/affine_transform_sparse_input.h
+@@ -33,6 +33,9 @@
+ #if !STOCKFISH
+ #include "affine_transform.h"
+ #endif
++#if defined(BINBO_DENSE)
++#include "../../binbo_cpu.h"
++#endif
+ 
+ /*
+   This file contains the definition for a fully connected layer (aka affine transform) with block sparse input.
+@@ -753,6 +756,38 @@
+ 
+ #if defined(USE_SSSE3) || USE_NEON >= 8
+ 
++#if defined(BINBO_DENSE) && defined(USE_AVX2) && !defined(USE_AVX512)
++        if constexpr (OutputDimensions == 16 && InputDimensions % 16 == 0 && PaddedInputDimensions == InputDimensions)
++        {
++            if (BinboCpu::use_dense())
++            {
++                // binbo: dense variant (no non-zero search; faster on P-cores). Zero input chunks add exactly zero and int32
++                // adds wrap, so the sums are the same bits as the sparse loop. 4 chunks (16 input bytes) go into both
++                // 128-bit lanes and each chunk is broadcast with an in-lane shuffle.
++                constexpr IndexType kNumChunks = InputDimensions / ChunkSize;
++                const __m256i* biasvec = reinterpret_cast<const __m256i*>(biases);
++                __m256i a0[4], a1[4];
++                a0[0] = biasvec[0]; a1[0] = biasvec[1];
++                for (int c = 1; c < 4; ++c) a0[c] = a1[c] = _mm256_setzero_si256();
++                const __m256i* w = reinterpret_cast<const __m256i*>(weights);
++                for (IndexType i = 0; i < kNumChunks; i += 4)
++                {
++                    const __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(input + i * ChunkSize)));
++                    const __m256i b0 = _mm256_shuffle_epi32(v, 0x00), b1 = _mm256_shuffle_epi32(v, 0x55);
++                    const __m256i b2 = _mm256_shuffle_epi32(v, 0xAA), b3 = _mm256_shuffle_epi32(v, 0xFF);
++                    SIMD::m256_add_dpbusd_epi32(a0[0], b0, w[(i + 0) * 2]); SIMD::m256_add_dpbusd_epi32(a1[0], b0, w[(i + 0) * 2 + 1]);
++                    SIMD::m256_add_dpbusd_epi32(a0[1], b1, w[(i + 1) * 2]); SIMD::m256_add_dpbusd_epi32(a1[1], b1, w[(i + 1) * 2 + 1]);
++                    SIMD::m256_add_dpbusd_epi32(a0[2], b2, w[(i + 2) * 2]); SIMD::m256_add_dpbusd_epi32(a1[2], b2, w[(i + 2) * 2 + 1]);
++                    SIMD::m256_add_dpbusd_epi32(a0[3], b3, w[(i + 3) * 2]); SIMD::m256_add_dpbusd_epi32(a1[3], b3, w[(i + 3) * 2 + 1]);
++                }
++                __m256i* outptr = reinterpret_cast<__m256i*>(output);
++                outptr[0] = _mm256_add_epi32(_mm256_add_epi32(a0[0], a0[1]), _mm256_add_epi32(a0[2], a0[3]));
++                outptr[1] = _mm256_add_epi32(_mm256_add_epi32(a1[0], a1[1]), _mm256_add_epi32(a1[2], a1[3]));
++                return;
++            }
++        }
++#endif
++
+ #if defined(USE_AVX512)
+         if constexpr (OutputDimensions % 16 == 0)
+         {

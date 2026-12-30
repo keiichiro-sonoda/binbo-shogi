@@ -209,6 +209,6 @@ round 2 の同じ校正と分布をまず追う。誤差が持続し、外部相
 
 ## 根拠
 
-- 方針: [AGENTS](../AGENTS.md)、[STATUS](../STATUS.md)、[DESIGN](../DESIGN.md)、[教師の方針](../docs/teacher_direction_2026-10-20.md)、[BACKLOG](../docs/BACKLOG.md)、[判定方法](../docs/evaluation_protocol.md)、[アピール下書き](../docs/denryusen7_appeal_draft.md)。
+- 方針: [AGENTS](../AGENTS.md)、[STATUS](../STATUS.md)、[DESIGN](../DESIGN.md)、[教師の方針](../docs/teacher_direction_2026-10-20.md)、[BACKLOG](../docs/BACKLOG.md)、[判定方法](../docs/evaluation_protocol.md)。
 - 直近の結果: [142](task142_public_suisho5.md)、[142 点検](task142_review_codex.md)、[145 / 145b](task145_suisho5_student.md)、[147](task147_self_relabel_train.md)、[147 点検](task147_review_codex.md)、[150](task150_wring_warmstart.md)、[150 原因調査](task150_why_codex.md)、[153](task153_selfplay_gen.md)、[154](task154_selfplay_wring.md)、[155](task155_result_ratio.md)、[156](task156_selfplay_audit.md)、[157](task157_king_center.md)、[158](task158_gikou_full.md)、[159](task159_wring_round2.md)、[149 wide 準備](task149_wide_net_prep.md)。
-- 条件の確認: [160 スクリプト](../experiments/alphazero/t160_wring_merged.py)、[159 スクリプト](../experiments/alphazero/t159_wring_round2.py)、[学習器](../trainer/train_nnue.py)、[frame](../experiments/alphazero/std_frame.py)、[本番手順](../docs/denryusen7_runbook.md)、[実戦準備記録](../docs/denryusen7_prep.md)、[保存方針](../docs/data_storage.md)。新しい測定値は本報告に含めていない。
+- 条件の確認: [160 スクリプト](../experiments/alphazero/t160_wring_merged.py)、[159 スクリプト](../experiments/alphazero/t159_wring_round2.py)、[学習器](../trainer/train_nnue.py)、[frame](../experiments/alphazero/std_frame.py)、[保存方針](../docs/data_storage.md)。新しい測定値は本報告に含めていない。

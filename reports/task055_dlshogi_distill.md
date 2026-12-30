@@ -52,4 +52,4 @@
 
 ## 成果物
 - `trainer/dlshogi_rescore.py`(cache 整列 re-score + 整列 assert)、`trainer/train_nnue.py --eval-npy`(教師ラベル差し替え)。
-- re-score ラベル(`caches/dlshogi_evals_8m/`)・`t055_*` モデルは**非コミット**(永続)。dlshogi モデルも非コミット(私的使用)。
+- re-score ラベル(`caches/dlshogi_evals_8m/`)・`t055_*` モデルは**非コミット**(永続)。dlshogi モデルも非コミット。

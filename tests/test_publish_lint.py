@@ -129,6 +129,57 @@ def test_bad_line_stops(repo: pathlib.Path, content: str, rule: str) -> None:
     assert f" {rule} " in r.stdout
 
 
+TRT = ("experiments/teacher_dl/kaggle/kaggle_trt_trial.py", ".".join(["11", "5", "0", "63"]))
+META = ("infra/aws_trial/bench/trial.sh", ".".join(["169", "254"] * 2))
+OTHER_IP = ".".join(["203", "0", "113", "7"])  # 説明用に予約された番号
+
+
+@pytest.mark.parametrize(("path", "value"), [TRT, META])
+def test_registered_lookalike_passes(repo: pathlib.Path, path: str, value: str) -> None:
+    commit(repo, {path: f"x=={value}\nhttp://{value}/ http://{value}/\n"})
+    assert lint(repo).returncode == 0
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    (TRT[0], OTHER_IP),                      # 同じファイルのほかの値
+    (TRT[0], f"{TRT[1]} {OTHER_IP}"),        # 同じ行に登録の値が先にある
+    (TRT[0], META[1]),                       # 組の取り違え
+    ("notes.txt", TRT[1]),                   # ほかのファイルの同じ値
+    ("sub/" + META[0], META[1]),             # パスの終わりだけが同じ
+])
+def test_unregistered_ip_still_stops(repo: pathlib.Path, path: str, text: str) -> None:
+    commit(repo, {path: text + "\n"})
+    proc = lint(repo)
+    assert proc.returncode == 1
+    assert "P2" in proc.stdout
+
+
+REF = ("experiments/lmp_point/xeon_lp.sh", "/" + "home/ref")
+
+
+def test_registered_work_folder_passes(repo: pathlib.Path) -> None:
+    commit(repo, {REF[0]: f"a=$W{REF[1]}/x b=$P{REF[1]}/y\n"})
+    assert lint(repo).returncode == 0
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    (REF[0], REF[1] + "/x"),                    # 変数の下でない本物の絶対パス
+    (REF[0], f"$W{REF[1]}/x {USER_DIR}"),       # 同じ行のほかの値
+    (REF[0], f"$W{REF[1]}erence/x"),            # 似た別の名前
+    ("notes.sh", f"$W{REF[1]}/x"),              # ほかのファイル
+])
+def test_unregistered_user_path_still_stops(repo: pathlib.Path, path: str, text: str) -> None:
+    commit(repo, {path: text + "\n"})
+    proc = lint(repo)
+    assert proc.returncode == 1
+    assert "P2" in proc.stdout
+
+
+def test_lookalike_in_message_stops(repo: pathlib.Path) -> None:
+    commit(repo, {TRT[0]: "x\n"}, message=f"use {TRT[1]}")
+    assert lint(repo).returncode == 1
+
+
 def test_denylisted_word_is_not_echoed(repo: pathlib.Path) -> None:
     commit(repo, {"notes.md": f"{SECRET_WORD}\n"})
     r = lint(repo)
@@ -165,7 +216,7 @@ def test_session_trailer_stops(repo: pathlib.Path) -> None:
     assert r.returncode == 1 and " P5 " in r.stdout
 
 
-@pytest.mark.parametrize("path", ["tools/denryusen/run.sh", "docs/denryusen7_prep.md", "eval/nn.bin", ".env"])
+@pytest.mark.parametrize("path", ["tools/denryusen/run.sh", "docs/denryusen7_example.md", "eval/nn.bin", ".env"])
 def test_never_publish_path_stops(repo: pathlib.Path, path: str) -> None:
     commit(repo, {path: "x\n"})
     r = lint(repo)

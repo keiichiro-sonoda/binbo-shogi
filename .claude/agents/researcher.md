@@ -2,7 +2,7 @@
 name: researcher
 description: Web や論文の調査を, 根拠の強さの印と出典つきでまとめる調べ役 (docs/agent_roles.md)。リポジトリの外の知見が要るときに使う。
 tools: Read, Grep, Glob, Bash, WebSearch, WebFetch, Write
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: high
 color: cyan
 ---
@@ -17,5 +17,5 @@ color: cyan
 - 見つからなかったものは「見つからなかった」と書く。推測で埋めない。
 
 出し方 (日本語):
-- 最初の行に `researcher (claude-opus-5-5, effort high)` と書く。
+- 最初の行に `researcher (claude-opus-5-6, effort high)` と書く。
 - 依頼の問いごとに知見を並べ, 最後に (a) 根拠の強い順の教訓, (b) このプロジェクトに当てはまること, (c) 資料の食い違いと証拠の弱い所。

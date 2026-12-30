@@ -6,8 +6,8 @@ wide-avxvnni-pgo), Threads 28, USI_Hash 8192, no book, YaneuraOu's `bench ... mo
 from the 10/29 floodgate games of binbo_t205 (plies 20, 40, ..., 100; first 40). The two engines alternate A B B A
 per pair of rounds so slow drift in the background load hits both; the load average is recorded before every run.
 
-Run it only when nothing heavy runs locally: no training (the trainer sits on CPUs 12-15), and pin_trainer.sh
-stopped (it would move the YaneuraOu-named build to the E-cores at nice 19 but not the wide one). The script refuses
+Run it only when nothing heavy runs locally: no training (the trainer sits on CPUs 12-15), and the
+CPU-pinning helper pin_trainer.sh (not published) stopped (it would move the YaneuraOu-named build to the E-cores at nice 19 but not the wide one). The script refuses
 to start otherwise.
 
     python t224_speed.py [rounds=4] [movetime_ms=2000]

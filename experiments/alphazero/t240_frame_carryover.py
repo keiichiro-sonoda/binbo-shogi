@@ -37,7 +37,7 @@ KEEP = [0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 20]   # game columns without wall clock 
 
 def carry_chunks(name):
     import xeon_frame
-    return xeon_frame.chunk_list(name, std_frame.SEED_SETS, std_frame.ANCHORS, std_frame.FV_DEFAULT)
+    return xeon_frame.chunk_list(name, std_frame.SEED_SETS, std_frame.ANCHORS_TASK203, std_frame.FV_DEFAULT)
 
 
 def fresh_chunks(name):

@@ -90,7 +90,7 @@ def main():
     frame = {}
     if not failures:
         print("=== T127 STAGE new standard frame (adopted eval, picked budgets, seeds 20272001-08) ===", flush=True)
-        std_frame.ANCHORS = dict(picks)   # the new yardstick; file names carry the node counts
+        std_frame.ANCHORS_TASK203 = dict(picks)   # the new yardstick; file names carry the node counts
         rows, bad = std_frame.measure(CAND, env)
         failures += bad
         for name, nodes in picks.items():

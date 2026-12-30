@@ -2,7 +2,7 @@
 name: record-checker
 description: 結果を記録したあと (STATUS, 全体地図, レポート, MODELS.md を直したあと) に, 数字・時刻・記録の決まりを機械的に確かめる点検役 (docs/agent_roles.md)。コミットの前に使う。
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 effort: medium
 color: green
 ---
@@ -23,5 +23,5 @@ color: green
 5. コミットの決まり (AGENTS.md): タスクに属するファイルだけ, セッションの URL・ID を書かない。ほかのリポジトリや別の作業の名前を書かない。
 
 出し方 (日本語):
-- 最初の行に `record-checker (claude-sonnet-5-5, effort medium)` と書く。
+- 最初の行に `record-checker (claude-sonnet-5-6, effort medium)` と書く。
 - 問題ごとに `ファイル:行`, 何が違うか, 元の値。問題がなければ「問題なし」と確かめた項目の一覧だけ。

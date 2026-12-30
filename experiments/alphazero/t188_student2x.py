@@ -61,7 +61,7 @@ def main():
                                             "--feature-dim", "256", "--hidden-dim", "32", "--batch", "1024",
                                             "--scale-cp", "600", "--lr", "1e-5", "--epochs", "2",
                                             "--init-weights", data / "models" / s2 / "nnue_final.pt"])
-    print(f"T188_ANCHORS {std_frame.ANCHORS} confirm={std_frame.CONFIRM_ANCHORS}", flush=True)
+    print(f"T188_ANCHORS {std_frame.ANCHORS_TASK203} confirm={std_frame.CONFIRM_ANCHORS_TASK203}", flush=True)
     base, bad = xeon_frame.remote_measure_sets(BASE)
     cand, bad2 = xeon_frame.remote_measure_sets(s2mr)
     total, per, per_set, bad3 = std_frame.delta_sets(cand, base, f"({s2mr} - {BASE})")
@@ -72,7 +72,7 @@ def main():
     verdict = "INVALID" if failures else "NO_BETTER"
     if total["ci95"][0] > 0 and not failures:
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             got = parallel({"base": lambda w=which: xeon_frame.remote_measure_sets(BASE, sets=CONF, which=w),
                             "cand": lambda w=which: xeon_frame.remote_measure_sets(s2mr, sets=CONF, which=w)})
             (cb, b1), (cc, b2) = got["base"], got["cand"]

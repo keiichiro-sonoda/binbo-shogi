@@ -1,0 +1,18 @@
+# 借りた機械に送るもの (DATA_ROOT からの道。向こうのデータの置き場の下の, 同じ道に置く)
+# 11/21 の Xeon の速さの測り (reports/xeon_judge_speed_2026-11-21.md) と同じエンジン・評価関数・命令の一覧
+# [自作, GPL のビルド] 候補の側のエンジン (やねうら王 820940e 無改変, 幅 512, AVX2)
+engines/yaneuraou_wide/wide-avx2
+# [自作の評価関数] 前の採用と, その次の候補 (どちらも今の採用ではない)
+eval_dirs/task279_fin_c64x4-fx/nn.bin
+eval_dirs/task283_fin_c0-124x4-fx/nn.bin
+# [今の採用の評価関数] 借りた非公開の機械に置いてよい (作者の決定)。配らない, 機械ごと消す
+eval_dirs/task299_fin_dl15b-k175-x8-e8-fx/nn.bin
+# [公開の物差し] tanuki- (エンジンと評価関数), AobaNNUE, つようら王11micro (と動かすやねうら王)
+engines/yaneuraou/source/YaneuraOu-by-gcc
+engines/yaneuraou/eval
+engines/aobannue/AobaNNUE/source/YaneuraOu-by-gcc
+engines/aobannue/AobaNNUE/eval
+engines/yaneuraou980/source/YaneuraOu-SFNN_ka2_2048_8_64_progress8
+public/tsuyouraou11/TuyouraOu11micro-SFNN_ka2_2048_8_64_progress8-epoch0010-20261001
+# [命令の一覧] 11/21 の測りの元 (48 本の対局の命令。結果のファイルは送らない)
+work/hashtest/chunks_p28.sh

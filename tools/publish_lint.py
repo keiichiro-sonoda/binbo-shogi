@@ -96,6 +96,21 @@ MESSAGE_IDENTITY = (USER_PATH, IPV4)
 TRAILER = re.compile(r"^[A-Za-z][A-Za-z-]*-[Bb]y:\s")
 # 生成物なので中身を選べない。4 連の版番号が IPV4 と衝突しうる
 GENERATED = ("Cargo.lock", "package-lock.json", "uv.lock")
+# IPV4 と形が同じだけの値。(パス, 値) の組が両方とも一致したものだけを通す。
+# ⚠️ 値だけ・パスだけの例外にしない (ほかのファイルの同じ値も, 同じファイルのほかの値も止める)。
+#    足すときは作者の了承を得て, 値の正体を注釈に書く。このファイル自身も検査されるので, 値は数の組で書く
+IPV4_LOOKALIKES = frozenset({
+    # ソフトの版の番号 (tensorrt-cu13)。2 つのファイルで同じ
+    ("experiments/teacher_dl/kaggle/kaggle_trt_trial.py", (11, 5, 0, 63)),
+    ("experiments/avg_teacher/kaggle/kaggle_relabel_aoba.py", (11, 5, 0, 63)),
+    # AWS が借りた機械の中だけに見せる, どの利用者でも同じ番号 (機械の種類などを読む)
+    ("infra/aws_trial/bench/trial.sh", (169, 254, 169, 254)),
+})
+# 絶対パスと形が同じだけの値 (パス, 値)。どれも `$W/` か `$P/` の下にある作業フォルダの名前で, 前の変数が検査の型から外れる
+USER_PATH_LOOKALIKES = frozenset(
+    (f"experiments/{p}", "/" + "home/ref") for p in (
+        "lmp_point/xeon_lp.sh", "fv_scale_point/xeon_fs.sh", "lmp_time/xeon_lt.sh",
+        "two_settings_time/xeon_ts.sh", "two_settings_clock/xeon_tc.sh"))
 
 # --------------------------------------------------------------------------
 # P4 非公開の履歴
@@ -272,6 +287,11 @@ def private_commits(repo: pathlib.Path, tokens: Iterable[str]) -> set[str]:
     return hits
 
 
+def is_lookalike(path: str, value: str) -> bool:
+    """IPV4 と形が同じだけの値として, このパスのこの値が登録されているか。書き方 (0 詰め) が違えば別の値。"""
+    return any(path == p and value == ".".join(map(str, v)) for p, v in IPV4_LOOKALIKES)
+
+
 def line_findings(path_or_msg: str, at: str, text: str, denylist: list[str], is_message: bool) -> Iterator[Finding]:
     """1 行に P1・P2・P3・P5 を当てる (P4 はまとめて照合するので別)。"""
     for name, pattern in SECRETS:
@@ -284,8 +304,14 @@ def line_findings(path_or_msg: str, at: str, text: str, denylist: list[str], is_
         if URL_CREDENTIALS.search(text):
             rules = tuple(r for r in rules if r is not EMAIL)
     for name, pattern in rules:
-        if m := pattern.search(text):
+        for m in pattern.finditer(text):
+            if pattern is IPV4[1] and not is_message and is_lookalike(path_or_msg, m.group(0)):
+                continue  # 同じ行のほかの値は見続ける
+            if pattern is USER_PATH[1] and not is_message and (path_or_msg, m.group(0)) in USER_PATH_LOOKALIKES \
+                    and text[max(0, m.start() - 2):m.start()] in ("$W", "$P"):
+                continue
             yield ("P2", at, f"{name} ({m.group(0)})")
+            break
     lowered = text.lower()
     for word in denylist:
         if word.lower() in lowered:

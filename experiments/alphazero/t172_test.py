@@ -364,7 +364,7 @@ raise SystemExit(trainer.main())
         self.assertEqual(result['best'], 'task172_R1')
         self.assertEqual(calls[0][1]['sets'], t172_run.std_frame.SEED_SETS)
         self.assertTrue(any(c[1].get('sets') == {'conf172': t172_run.std_frame.spaced_set(20295000)} for c in calls))
-        self.assertTrue(any(c[1].get('which') == t172_run.std_frame.CONFIRM_ANCHORS for c in calls))
+        self.assertTrue(any(c[1].get('which') == t172_run.std_frame.CONFIRM_ANCHORS_TASK203 for c in calls))
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 name: drift-checker
 description: 時間を決めて任された作業 (夜など) の途中で, 新しい文脈から日誌と目的を読み, 元の問いに近づいているか・続けてよいかを判定する点検役 (docs/agent_roles.md)。2〜3 時間ごとに使う。
 tools: Read, Grep, Glob
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: high
 color: yellow
 ---
@@ -28,6 +28,6 @@ color: yellow
 4. 作者の判断が要るのに, Claude が勝手に決めていることがないか。
 
 出し方 (日本語, 1 ページ以内):
-- 最初の行に `drift-checker (claude-opus-5-5, effort high)` と書く。
+- 最初の行に `drift-checker (claude-opus-5-6, effort high)` と書く。
 - 「続けてよい / 直してから続ける / 止めて作者に聞く」のどれかを最初に書き, 理由を 3〜6 行で。
 - 指摘は, 日誌の該当の行を引いて具体的に。褒め言葉と一般論は書かない。

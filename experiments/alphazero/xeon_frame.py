@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Play standard-frame chunks on the idle Xeon (docs/remote_worker.md) and bring the TSVs home.
+"""Play standard-frame chunks on the idle Xeon (the worker, reached over ssh) and bring the TSVs home.
 
 Node-fixed games reproduce across machines (checked 2026-10-24: chunks of the adopted eval replayed on the Xeon
 match the 14700KF records game for game, depth and nodes included), so a chunk played there is the same chunk.
@@ -25,15 +25,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import std_frame  # noqa: E402
 
-HOST = os.environ.get("BINBO_WORKER_HOST", "xeon-worker")   # ssh の接続先の別名 (~/.ssh/config で定義する)
-REMOTE = os.environ.get("BINBO_WORKER_DATA", "")   # mirrors DATA_ROOT: the absolute data directory on the worker
+
+
+def _worker():
+    """BINBO_WORKER_*: the environment, else the lines NAME=value of $DATA_ROOT/worker.env (kept outside git), if any."""
+    f = Path(os.environ.get("DATA_ROOT") or Path.home() / "binbo-shogi-data") / "worker.env"
+    lines = f.read_text(encoding="utf-8").splitlines() if f.is_file() else []
+    return dict(x.strip().split("=", 1) for x in lines if x.startswith("BINBO_WORKER_") and "=" in x) | {
+        k: v for k, v in os.environ.items() if k.startswith("BINBO_WORKER_") and v}
+
+
+HOST = _worker().get("BINBO_WORKER_HOST", "xeon-worker")   # ssh の接続先の別名 (~/.ssh/config で定義する)
+REMOTE = _worker().get("BINBO_WORKER_DATA", "")   # mirrors DATA_ROOT: the absolute data directory on the worker
 PARALLEL = 20   # 2 engines x ~1.23 GB resident each (default 1 GiB hash) = ~2.45 GB per game; the Xeon has 62 GB
-GB_PER_GAME = 2.6
+GB_PER_GAME = DEFAULT_GB_PER_GAME = 2.6
+# 11/21 (reports/judge_speed_hash128.md): with USI_Hash=128 on both engines a game needs ~0.78 GB, and 40 games at once
+# play 1.42x the games per hour of the default (20 at once, 1 GiB hash). Opt-in only: a caller passes its chunks through
+# with_hash(), takes the parallelism from hash_setup(mb) and reads the records with measure_sets_hash().
+HASH_PARALLEL = {128: 40}
+HASH_GB_PER_GAME = {128: 0.9}
 
 
 def ssh(cmd, check=True, capture=False):
     if not REMOTE:
-        sys.exit("xeon_frame: set BINBO_WORKER_DATA to the absolute data directory on the worker")
+        sys.exit("xeon_frame: set BINBO_WORKER_HOST to the ssh alias of the worker and BINBO_WORKER_DATA to the "
+                 "absolute data directory on it")
     return subprocess.run(["ssh", HOST, cmd], check=check, text=True, capture_output=capture)
 
 
@@ -41,7 +57,7 @@ def remote_path(path, data):
     return f"{REMOTE}/{Path(path).relative_to(data)}"
 
 
-def chunk_list(eval_name, sets, which, fv):
+def chunk_list(eval_name, sets, which, fv, hash_mb=None):
     """(command, local tsv) pairs exactly as std_frame.measure_sets builds them."""
     repo, data, logs, binbo, yane, anchors = std_frame.paths()
     eval_dir = data / "eval_dirs" / eval_name
@@ -50,12 +66,130 @@ def chunk_list(eval_name, sets, which, fv):
     for set_name, seeds in sets.items():
         for anchor, nodes in which.items():
             bin_b, eval_b = anchors[anchor]
-            for s, tsv in zip(seeds, std_frame.tsv_names(logs, eval_name, anchor, fv, seeds, set_name, nodes)):
+            for s, tsv in zip(seeds, std_frame.tsv_names(logs, eval_name, anchor, fv, seeds, set_name, nodes,
+                                                          hash_mb)):
                 cmd = ["yane-vs-yane-ex", "--a-bin", yane, "--a-eval", eval_dir, *fv_opt, "--a-nodes", std_frame.NODES,
                        "--b-bin", bin_b, "--b-eval", eval_b, "--b-nodes", nodes, "--seed", s, "--games",
                        std_frame.CHUNK, "--opening-plies", "6", "--max-plies", "320"]
                 out.append((cmd, tsv))
     return out
+
+
+def with_hash(chunks, mb, remote_check=True):
+    """The same chunks with USI_Hash=mb on both engines. The hash size changes the games (not the node budget), so
+    records of different sizes must never be read as one arm: every tsv's set prefix (the part before the first "_")
+    has to carry h<mb>, e.g. sets named t288h128_cf820. Raises otherwise."""
+    if mb not in HASH_PARALLEL:
+        raise ValueError(f"USI_Hash={mb} has not been measured (reports/judge_speed_hash128.md)")
+    out = []
+    for cmd, tsv in chunks:
+        if std_frame.hash_mark(tsv.name) != mb:
+            raise ValueError(f"{tsv.name}: the set prefix must end in h{mb}")
+        if any(opt_name(a, "=") == "usi_hash" for a in cmd):
+            raise ValueError(f"{tsv.name}: USI_Hash is already set")
+        out.append(([*cmd, "--a-opt", f"USI_Hash={mb}", "--b-opt", f"USI_Hash={mb}"], tsv))
+    check_hash([tsv for _, tsv in out], mb)   # a finished record under this name played with another size: stop
+    found = local_option_files(out)   # an eval directory is copied to the Xeon as it is
+    if found:
+        raise RuntimeError(f"option files here would be copied to the Xeon or override the engines' options: {found}")
+    if remote_check:   # False only for offline self-tests; chunks that will be played keep the default
+        found = remote_option_files(out)
+        if found:
+            raise RuntimeError(f"option files on the Xeon would override the engines' options: {found}")
+    return out
+
+
+def opt_name(text, sep):
+    """An option's name as the engine matches it (caseless, surrounding blanks ignored); "" when `text` has no sep."""
+    text = str(text)
+    return text.split(sep, 1)[0].strip().lower() if sep in text else ""
+
+
+def remote_option_files(chunks):
+    """engine_options.txt / eval_options.txt the engines would read at isready on the Xeon (they override what the
+    command line sets, and the record's header would still say what was sent). Returns the paths that exist.
+    with_hash() calls it before the games; an experiment's post-run check calls it again after them (a file put there
+    while the job waited would not show in any log)."""
+    data = std_frame.paths()[1]
+    dirs = {REMOTE}
+    for cmd, _ in chunks:
+        for flag, name in (("--a-bin", None), ("--b-bin", None), ("--a-eval", "eval"), ("--b-eval", "eval")):
+            path = Path(str(cmd[cmd.index(flag) + 1]))
+            path = Path(remote_path(path, data)) if str(path).startswith(str(data)) else path
+            dirs.add(str(path if name else path.parent))
+    names = " ".join(shlex.quote(f"{d}/{f}") for d in sorted(dirs) for f in ("engine_options.txt", "eval_options.txt"))
+    r = ssh(f"ls -d {names} 2>/dev/null; echo OPTION_FILES_CHECKED", check=True, capture=True)
+    lines = r.stdout.split()
+    if lines[-1:] != ["OPTION_FILES_CHECKED"]:
+        raise RuntimeError("could not check option files on the Xeon")
+    return lines[:-1]
+
+
+def local_option_files(chunks):
+    """The same two files next to the local engines and in the local eval directories (run_remote / remote_run rsync
+    eval directories to the Xeon after with_hash() has looked there). Returns the paths that exist."""
+    dirs = set()
+    for cmd, _ in chunks:
+        for flag, is_dir in (("--a-bin", False), ("--b-bin", False), ("--a-eval", True), ("--b-eval", True)):
+            path = Path(str(cmd[cmd.index(flag) + 1]))
+            dirs.add(path if is_dir else path.parent)
+    return sorted(str(d / f) for d in dirs for f in ("engine_options.txt", "eval_options.txt") if (d / f).exists())
+
+
+def hash_of(tsv):
+    """(a, b) USI_Hash in MB as the record's header states them (extra_a=[...] extra_b=[...]); None = the default."""
+    head = tsv.read_text(encoding="utf-8").split("\n", 3)[:3]
+    line = next((x for x in head if x.startswith("yane_options=")), None)
+    if line is None:
+        raise ValueError(f"{tsv.name}: no yane_options header")
+    sides = []
+    for key in ("extra_a=[", "extra_b=["):
+        if key not in line:
+            raise ValueError(f"{tsv.name}: no {key}...] in the header")
+        opts = line.split(key, 1)[1].split("]", 1)[0]
+        vals = [o.split(":", 1)[1].strip() for o in opts.split(",") if opt_name(o, ":") == "usi_hash"]
+        if len(vals) > 1:
+            raise ValueError(f"{tsv.name}: USI_Hash set twice")
+        sides.append(int(vals[0]) if vals else None)
+    return tuple(sides)
+
+
+def check_hash(tsvs, mb):
+    """Every finished record was played with USI_Hash=mb on both engines. Raises otherwise. An unfinished file (a
+    write cut short) is not checked: it is replayed and overwritten, and measure_sets_hash refuses it as incomplete."""
+    for tsv in tsvs:
+        if std_frame.t106.complete(tsv) and hash_of(tsv) != (mb, mb):
+            raise ValueError(f"{tsv.name}: played with USI_Hash {hash_of(tsv)}, not {mb} on both sides")
+
+
+def hash_setup(mb):
+    """Set the memory estimate for USI_Hash=mb games and return how many to play at once (one call, so a caller
+    cannot take the 40 without the smaller estimate and wait for memory the Xeon does not have). hash_setup(None)
+    puts the default-hash estimate back; call it before default-hash games in the same process."""
+    global GB_PER_GAME
+    GB_PER_GAME = DEFAULT_GB_PER_GAME if mb is None else HASH_GB_PER_GAME[mb]
+    return PARALLEL if mb is None else HASH_PARALLEL[mb]
+
+
+def measure_sets_hash(eval_name, mb, sets, which, fv=std_frame.FV_DEFAULT):
+    """What std_frame.measure_sets returns ({set: {anchor: rows}}, failures), for records played through with_hash().
+    It never plays and never falls back to default sets or anchors: every chunk named by `sets` x `which` must be
+    complete and state USI_Hash=mb on both sides, and exactly those files are combined."""
+    if not sets or not which or any(not seeds for seeds in sets.values()):
+        raise ValueError("sets and which must be given and non-empty")
+    logs = std_frame.paths()[2]
+    out, failures = {}, []
+    for set_name, seeds in sets.items():
+        for anchor, nodes in which.items():
+            names = std_frame.tsv_names(logs, eval_name, anchor, fv, seeds, set_name, nodes, mb)
+            short = [n.name for n in names if not std_frame.t106.complete(n)]
+            if short:
+                raise RuntimeError(f"{len(short)} chunks are not complete: {short[:3]} ...")
+            check_hash(names, mb)
+            rows, bad = std_frame.t106.combine(names, std_frame.CHUNK)
+            out.setdefault(set_name, {})[anchor] = rows
+            failures += bad
+    return out, failures
 
 
 def free_kb():
@@ -141,7 +275,7 @@ def run_remote(eval_names, chunks, parallel, tag):
 def remote_measure_sets(eval_name, sets=None, which=None, fv=std_frame.FV_DEFAULT, parallel=PARALLEL, tag=None):
     """Play `eval_name`'s missing chunks on the Xeon, then return std_frame.measure_sets (all reused locally)."""
     sets = sets or std_frame.SEED_SETS
-    which = which or std_frame.ANCHORS
+    which = which or std_frame.ANCHORS_TASK203
     tag = tag or f"{eval_name}_{'_'.join(sets)}_{'_'.join(which)}"
     run_remote([eval_name], chunk_list(eval_name, sets, which, fv), parallel, tag)
     return std_frame.measure_sets(eval_name, fv=fv, sets=sets, which=which)
@@ -157,7 +291,7 @@ def main():
     args = ap.parse_args()
     sets = ({args.prefix or f"conf{args.confirm}": std_frame.spaced_set(args.confirm)} if args.confirm
             else std_frame.SEED_SETS)
-    which = std_frame.CONFIRM_ANCHORS if args.micro else std_frame.ANCHORS
+    which = std_frame.CONFIRM_ANCHORS_TASK203 if args.micro else std_frame.ANCHORS_TASK203
     chunks = [c for name in args.evals for c in chunk_list(name, sets, which, std_frame.FV_DEFAULT)]
     run_remote(args.evals, chunks, args.parallel, f"{'+'.join(args.evals)}_{'_'.join(sets)}_{'_'.join(which)}")
 

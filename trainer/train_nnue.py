@@ -43,6 +43,7 @@ import math
 import json
 import os
 import time
+import types
 import warnings
 
 import numpy as np
@@ -52,11 +53,13 @@ from torch import nn
 try:
     from . import kp
     from . import progress as progress_mod
+    from . import halfka_hm as hm_mod
     from .nnue import (DEFAULT_EVAL_SCALE_CP, PROGRESS_KEYS, STACK_KEYS, CanonicalNNUE, KppNNUE, MinimalNNUE,
                        QATSharedNNUE, eval_to_winrate)
 except ImportError:
     import kp
     import progress as progress_mod
+    import halfka_hm as hm_mod
     from nnue import (DEFAULT_EVAL_SCALE_CP, PROGRESS_KEYS, STACK_KEYS, CanonicalNNUE, KppNNUE, MinimalNNUE,
                       QATSharedNNUE, eval_to_winrate)
 
@@ -98,6 +101,53 @@ def pearson(a: torch.Tensor, b: torch.Tensor) -> float:
     if denom.item() == 0.0:
         return 0.0
     return (a * b).sum().item() / denom.item()
+
+
+def fast_options_of(args) -> dict | None:
+    """--sfnn-fused-tail / --ft-warps as given (None when neither is). Stored in the checkpoint only when given (other
+    checkpoints keep their content), and a resume must give the same, also on the paths that keep no run identity
+    (a single cache, no schedule) and when the run identity's own check is skipped (code review r2, r3)."""
+    return {k: getattr(args, k) for k in ('sfnn_fused_tail', 'ft_warps', 'ft_half_scales') if hasattr(args, k)} or None
+
+
+def check_fast_options(resume: dict, fast_options: dict | None) -> None:
+    if resume.get('fast_options') != fast_options:
+        raise ValueError("resume options changed: --sfnn-fused-tail / --ft-warps / --ft-half-scales must match the "
+                         "checkpoint")
+
+
+def parse_half_scales(text: str) -> tuple[int, int] | None:
+    """--ft-half-scales M,V -> (M, V), the log2 of the float16 scales of the FT rows' m and v; None if malformed.
+    Bounds: the scaled values must stay finite float32 and the scale's inverse a normal float32."""
+    try:
+        m, v = (int(x) for x in text.split(","))
+    except ValueError:
+        return None
+    return (m, v) if all(0 <= x <= 60 for x in (m, v)) else None
+
+
+def apply_half_scales(args, ftf) -> tuple[int, int] | None:
+    """Task 324: --ft-half-scales replaces ft_fused's HALF_M_SCALE / HALF_V_SCALE (2**28, 2**39 when not given) in
+    this process. Nothing is changed without the option."""
+    if not hasattr(args, "ft_half_scales"):
+        return None
+    m, v = parse_half_scales(args.ft_half_scales)
+    ftf.HALF_M_SCALE = float(2 ** m)
+    ftf.HALF_V_SCALE = float(2 ** v)
+    return m, v
+
+
+def half_clip_counts(state: dict, ms: float, vs: float) -> dict:
+    """Task 324 (--ft-half-clip-every): the FT rows' float16 m and v at the slot's maximum (|stored| = 65504: the
+    kernel clamps there, so a clipped value shows as this; a value rounding up to it too), NaN counts, and the largest
+    value in real units (stored / scale)."""
+    out = {}
+    for name, t, scale in (("m", state["exp_avg"], ms), ("v", state["exp_avg_sq"], vs)):
+        a = t.abs()
+        out[f"{name}_at_max"] = int((a >= 65504).sum().item())
+        out[f"{name}_nan"] = int(torch.isnan(t).sum().item())
+        out[f"{name}_max"] = float(torch.nan_to_num(a, nan=0.0).max().item()) / scale if t.numel() else 0.0
+    return out
 
 
 def run_batches(
@@ -155,6 +205,31 @@ def run_batches(
     if async_loss:
         total_loss = torch.tensor(loss_so_far, dtype=torch.float64, device=device)
     resident = getattr(indices, "resident", False)
+    # Task 276: the autograd-free step applies to the plain wdl MSE objective of a model that asked for it
+    fused_step = (train and shared and getattr(model, "fused_head", False) and objective == "wdl"
+                  and model.dropout.p == 0.0
+                  and row_weight is None and not (wdl_target is not None and wdl_weight > 0.0)
+                  and type(criterion) is nn.MSELoss and criterion.reduction == "mean")
+    fused_rows = False
+    if fused_step:
+        try:
+            from .ft_fused import can_train_rows, train_rows as _fused_train_rows, train_step as _fused_train_step
+        except ImportError:
+            from ft_fused import can_train_rows, train_rows as _fused_train_rows, train_step as _fused_train_step
+        # a resident compact chunk: one kernel decodes, flips and collapses the batch's features
+        fused_rows = (resident and can_train_rows(indices, features_per_pos) and targets.is_cuda
+                      and not getattr(model, "halfka_hm", False))   # Task 305: HalfKA_hm2 takes train_step
+    # --sfnn-fused-tail (the sfnn_tail module): the SFNN's product and stacks without autograd, the same bits
+    sfnn_tail = (train and shared and getattr(model, "sfnn_fused_tail", False) and objective == "wdl"
+                 and row_weight is None and not (wdl_target is not None and wdl_weight > 0.0)
+                 and type(criterion) is nn.MSELoss and criterion.reduction == "mean")
+    if train and getattr(model, "sfnn_fused_tail", False) and not sfnn_tail:
+        raise RuntimeError("--sfnn-fused-tail needs the plain wdl MSE objective (no --wdl-weight, no row weights)")
+    if sfnn_tail:
+        try:
+            from .sfnn_tail import train_step as _sfnn_tail_step
+        except ImportError:
+            from sfnn_tail import train_step as _sfnn_tail_step
     preds = torch.empty(n, dtype=torch.float32) if not train else torch.empty(0)
     pred_cursor = 0
     for start in range(start_at, m, batch_size):
@@ -163,6 +238,19 @@ def run_batches(
         )
         if resident:
             rows = rows.to(device, non_blocking=True)
+        if fused_rows:
+            flip = None
+            if mirror_perm is not None:    # the same draw as below (the generator's stream does not change)
+                flip = (torch.rand(rows.shape[0], generator=gen) < 0.5).to(torch.uint8).to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            loss = _fused_train_rows(model, indices, rows, flip, mirror_perm, targets[rows])
+            if before_update is not None:
+                before_update()
+            optimizer.step()
+            total_loss += loss.to(torch.float64) * rows.shape[0] if async_loss else loss.item() * rows.shape[0]
+            if on_batch is not None:
+                on_batch(start + batch_size, total_loss)
+            continue
         batch_idx = indices[rows].long()
         b = batch_idx.shape[0]
         # Mirror augmentation (train only): flip each position L-R with prob 0.5 by
@@ -210,7 +298,20 @@ def run_batches(
             offsets = torch.arange(0, b * features_per_pos, features_per_pos, dtype=torch.long, device=device)
             model_args = (flat, offsets)
 
-        if train:
+        if train and fused_step:
+            # Task 276: forward, loss and backward without autograd (trainer/ft_fused.py train_step)
+            optimizer.zero_grad(set_to_none=True)
+            loss = _fused_train_step(model, *model_args, target)
+            if before_update is not None:
+                before_update()
+            optimizer.step()
+        elif train and sfnn_tail:
+            optimizer.zero_grad(set_to_none=True)
+            loss = _sfnn_tail_step(model, *model_args, target)
+            if before_update is not None:
+                before_update()
+            optimizer.step()
+        elif train:
             optimizer.zero_grad(set_to_none=True)
             logits = model(*model_args)
             pred = (logits * scale_cp if objective == "cp"
@@ -338,6 +439,10 @@ def _main(resources) -> int:
                              "same val record required; one chunk is an exact --manifest alias")
     parser.add_argument("--psv-chunks", default=argparse.SUPPRESS,
                         help="comma list path[:lo:hi]; decode one ahead; CLI chunk order every epoch")
+    parser.add_argument("--psv-block-stamps", default=argparse.SUPPRESS,
+                        help="12/14: comma list of trainer.psv_block_stamp files; a --psv-chunks/--val-psv file with "
+                             "one is not read whole at start/resume, each range is checked when decoded (stops on "
+                             "a mismatch). The run identity is the same as without it")
     parser.add_argument("--psv-threads", type=int, default=argparse.SUPPRESS,
                         help="Rust decoder threads (default 8)")
     parser.add_argument("--psv-max-abs-cp", type=int, default=argparse.SUPPRESS,
@@ -411,6 +516,10 @@ def _main(resources) -> int:
     parser.add_argument("--lazy-ft-kernel", action="store_true", default=argparse.SUPPRESS,
                         help="Task 271: with --lazy-ft-adam on CUDA, run the lazy FT step and the touched-row "
                              "table as one GPU kernel each (bit-identical weights, about 2.4x faster at width 512)")
+    parser.add_argument("--fused-ft", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 276: with --lazy-ft-adam on CUDA, the FT forward, backward and lazy Adam update as "
+                             "fused GPU kernels (trainer/ft_fused.py). Same mathematics as the default path, another "
+                             "order of the float sums: not bit-identical to it, about 2x faster than --lazy-ft-kernel")
     parser.add_argument("--row-mask", default=None,
                         help=".npy bool over the (limited) train rows; False rows are never trained on")
     parser.add_argument("--vm", action="store_true",
@@ -428,6 +537,24 @@ def _main(resources) -> int:
                         help="save a resumable train_state.pt every N minutes (and at every epoch end)")
     parser.add_argument("--resume", action="store_true",
                         help="continue from <out>/train_state.pt if present (same args required)")
+    parser.add_argument("--ft-state-half", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 276 (experimental, CHANGES the training): with --fused-ft, store the FT rows' Adam "
+                             "moments as scaled float16 (m to nearest, v with stochastic rounding)")
+    parser.add_argument("--ft-half-scales", default=argparse.SUPPRESS, metavar="M,V",
+                        help="Task 324 (with --ft-state-half): store the FT rows' m times 2**M and v times 2**V "
+                             "(without it: 28,39). Recorded in the run identity and the checkpoint; a resume must "
+                             "give the same")
+    parser.add_argument("--ft-half-clip-every", type=int, default=argparse.SUPPRESS, metavar="N",
+                        help="Task 324 (with --ft-state-half): every N optimizer updates print FT_HALF_CLIP, the FT "
+                             "rows' m and v stored at the float16 maximum (clipped by the scale), NaNs and the "
+                             "largest value. Logging only (the training is the same); not in the run identity")
+    parser.add_argument("--chunk-ahead", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 276: PSV training brings the next chunk onto the device (resident indices, targets) "
+                             "on a helper thread while the current one trains; the same training, about 1 s less "
+                             "per chunk. Needs device memory for two chunks")
+    parser.add_argument("--checkpoint-on-timer", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 276: chunked/PSV training writes the resume state only every --checkpoint-minutes "
+                             "(and on a stop request and at an epoch's last chunk), not at every chunk boundary")
     parser.add_argument("--stop-file", default=None,
                         help="if this file appears, save train_state.pt and exit with code 75 (paused)")
     parser.add_argument("--decisive-cp", type=float, default=500.0, help="|cp|>= this counts as a decisive position")
@@ -478,6 +605,30 @@ def _main(resources) -> int:
     parser.add_argument("--init-single-stack", action="store_true", default=argparse.SUPPRESS,
                         help="Task 269: --init-weights is a single-stack checkpoint of the same shape; it fills "
                              "the shared part and the per-stack deltas start at 0 (needs --stacks > 1)")
+    # Task 305. Absent unless given, so run identities and configs of other runs do not change.
+    parser.add_argument("--halfka-hm", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 305: the HalfKA_hm2 input of YaneuraOu (trainer/halfka_hm.py) on the same shared "
+                             "HalfKP data: the tie's collapse map sends HalfKP indices and appended king pair codes "
+                             "to HalfKA_hm2 rows. Needs --qat --qat-tie, one stack, no --vm / KA / KPP options")
+    parser.add_argument("--sfnn", action="store_true", default=argparse.SUPPRESS,
+                        help="Task 305 stage 2: YaneuraOu's SFNN without PSQT (trainer/sfnn.py: product FT, nine "
+                             "king-rank stacks, 16 -> 30 -> 32 -> 1 with the skip) on --halfka-hm; --feature-dim is "
+                             "the accumulator width of one perspective (a multiple of 64); --hidden-dim(2) are ignored")
+    # Task 337. Absent unless given, so run identities, checkpoints and configs of other runs do not change.
+    parser.add_argument("--sfnn-buckets", choices=("k3k3z",), default=argparse.SUPPRESS,
+                        help="with --sfnn: the king-rank stacks by the own back rank / second rank / the rest "
+                             "(YaneuraOu's k3k3z) instead of the default thirds of the board (k3k3)")
+    # SFNN 1536 trainer speed (12/9). Absent unless given (run identities of other runs do not change).
+    parser.add_argument("--sfnn-fused-tail", action="store_true", default=argparse.SUPPRESS,
+                        help="with --sfnn --fused-ft and the plain wdl MSE objective: SFNN's product and nine stacks "
+                             "(forward, loss, backward) as a few GPU kernels instead of autograd's small ops "
+                             "(the sfnn_tail module). The matrix products are autograd's own calls; the result is "
+                             "the default path's bit for bit (its test checks it)")
+    parser.add_argument("--ft-warps", default=argparse.SUPPRESS, metavar="T,B,A,H",
+                        help="with --fused-ft: the warps per program of trainer/ft_fused.py's kernels (table, bag, "
+                             "adam, head; the default is 4,4,4,4 or the T276_WARPS environment variable). Recorded "
+                             "in the run identity. The FT kernels give the same bits at any value; the HalfKP head "
+                             "kernel's sums may round differently")
     parser.add_argument("--eval-npy", default=None,
                         help="teacher-label swap (Task 055): dir with {train,val}_dlshogi_evals.npy "
                              "(cp, aligned to the cache positions) to use as the cp target instead of "
@@ -497,6 +648,8 @@ def _main(resources) -> int:
     # Remove the new CLI field entirely to retain legacy run identities/history.
     chunk_arg = vars(args).pop('chunk_manifests', None)
     psv_arg = getattr(args, 'psv_chunks', None)
+    # 12/14: how the data is checked, not what is trained, so kept out of the run identity (a run may switch on resume)
+    block_arg = vars(args).pop('psv_block_stamps', None)
     val_psv = getattr(args, 'val_psv', None)
     val_every = getattr(args, 'val_every_chunks', 0)
     update_schedule = args.lr_schedule in ('wsd', 'cosine-updates')
@@ -508,6 +661,8 @@ def _main(resources) -> int:
     if max_abs_cp is not None and (psv_arg is None or update_schedule or max_abs_cp < 0):
         # update schedules count planned updates from the full chunk rows, so they would not match the kept rows
         parser.error('--psv-max-abs-cp needs --psv-chunks, N >= 0 and no update-count LR schedule')
+    if block_arg is not None and psv_arg is None and not val_psv:
+        parser.error('--psv-block-stamps needs --psv-chunks or --val-psv')
     if not args.cache_dir and not (psv_arg and val_psv and args.out):
         parser.error('cache_dir required unless --psv-chunks, --val-psv and --out are given')
     if val_every < 0 or (val_every and not (psv_arg or chunk_arg)):
@@ -521,15 +676,19 @@ def _main(resources) -> int:
             parser.error('update schedules require KP, epochs>0 and batch-size>0')
     elif hasattr(args, 'lr_warmup_updates') or hasattr(args, 'lr_decay_frac'):
         parser.error('--lr-warmup-updates/--lr-decay-frac require an update schedule')
-    stream = None
+    stream = val_range = None
     if psv_arg is not None or val_psv:
         try:
             from . import psv_stream
         except ImportError:
             import psv_stream
         args.psv_threads = getattr(args, 'psv_threads', 8)
-        stream = psv_stream.Stream(psv_arg, args.psv_threads, max_abs_cp)
+        stream = psv_stream.Stream(psv_arg, args.psv_threads, max_abs_cp, block_arg)
         resources.callback(stream.close)
+        if block_arg is not None:
+            # the validation range is resolved once and that one is checked, decoded and recorded (pre-run review)
+            val_range = psv_stream.parse_range(val_psv) if val_psv else None
+            stream.check_blocks_used(val_range)
     chunk_paths = None
     chunks = None
     if chunk_arg is not None:
@@ -556,6 +715,28 @@ def _main(resources) -> int:
         parser.error("--stacks S (S > 1) and --progress PATH go together and need --qat")
     if hasattr(args, 'init_single_stack') and (stacks == 1 or not args.init_weights):
         parser.error("--init-single-stack needs --stacks > 1 and --init-weights")
+    halfka_hm = getattr(args, 'halfka_hm', False)
+    if halfka_hm and (not (args.qat and args.qat_tie) or stacks > 1 or args.vm or args.canonical_shared_ka
+                      or args.canonical_shared_kav2 or args.kpp_zone or args.canonical
+                      or getattr(args, 'lazy_ft_kernel', False)):
+        parser.error("--halfka-hm needs --qat --qat-tie and no --stacks/--vm/KA/KPP/--canonical/--lazy-ft-kernel")
+    sfnn = getattr(args, 'sfnn', False)
+    if sfnn and (not halfka_hm or args.feature_dim % 64 or args.dropout != 0.0):
+        parser.error("--sfnn needs --halfka-hm, --feature-dim a multiple of 64 and no dropout")
+    if hasattr(args, 'sfnn_buckets') and not sfnn:
+        parser.error("--sfnn-buckets needs --sfnn")
+    # refused here too, so the options are never accepted and then left unused (code review r1)
+    if getattr(args, 'sfnn_fused_tail', False) and not (sfnn and args.lazy_ft_adam and getattr(args, 'fused_ft', False)):
+        parser.error("--sfnn-fused-tail needs --sfnn --lazy-ft-adam --fused-ft")
+    if hasattr(args, 'ft_warps') and not (args.lazy_ft_adam and getattr(args, 'fused_ft', False)):
+        parser.error("--ft-warps needs --lazy-ft-adam --fused-ft")
+    if (hasattr(args, 'ft_half_scales') or hasattr(args, 'ft_half_clip_every')) and \
+            not (getattr(args, 'ft_state_half', False) and args.lazy_ft_adam and getattr(args, 'fused_ft', False)):
+        parser.error("--ft-half-scales / --ft-half-clip-every need --ft-state-half --lazy-ft-adam --fused-ft")
+    if hasattr(args, 'ft_half_scales') and parse_half_scales(args.ft_half_scales) is None:
+        parser.error("--ft-half-scales needs two integers M,V in 0..60 (log2 of the scales of m and v)")
+    if hasattr(args, 'ft_half_clip_every') and args.ft_half_clip_every < 1:
+        parser.error("--ft-half-clip-every needs N >= 1")
     if args.epochs < 0:
         parser.error("--epochs must be nonnegative (0: Task 149 initialization-only check)")
     if args.max_steps is not None and (args.max_steps < 1 or args.kpp_zone or args.epochs < 1):
@@ -649,7 +830,8 @@ def _main(resources) -> int:
     if val_psv:
         # Device selection is the same as below; explicit CPU never touches CUDA.
         val_device = ('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device
-        val_psv_idx, val_eval, val_psv_wdl = stream.validation(val_psv, val_device)
+        val_spec = val_psv if val_range is None else '%s:%d:%d' % val_range
+        val_psv_idx, val_eval, val_psv_wdl = stream.validation(val_spec, val_device)
         val_idx = val_psv_idx
     # Teacher-label swap (Task 055): replace the cp targets with externally re-scored
     # evals (e.g. dlshogi distillation), aligned to the cache positions. Same KP
@@ -925,9 +1107,14 @@ def _main(resources) -> int:
                 from .binbo_to_yane import build_collapse_map
             except ImportError:
                 from binbo_to_yane import build_collapse_map
-            tie_map = build_collapse_map(vm=args.vm)
-            n_tied = int((tie_map[:kp.VIEW_DIM] != np.arange(kp.VIEW_DIM)).sum())
-            print(f"qat_tie=on collapse_map: {n_tied} features tied to representatives, side->pad")
+            if halfka_hm:   # Task 305
+                tie_map = hm_mod.build_collapse_map()
+                print(f"halfka_hm=on collapse_map: {len(tie_map)} codes (HalfKP + king pairs) -> "
+                      f"{hm_mod.HM_DIM} HalfKA_hm2 rows, side->pad")
+            else:
+                tie_map = build_collapse_map(vm=args.vm)
+                n_tied = int((tie_map[:kp.VIEW_DIM] != np.arange(kp.VIEW_DIM)).sum())
+                print(f"qat_tie=on collapse_map: {n_tied} features tied to representatives, side->pad")
         stack_kw = {}
         if stacks > 1:   # Task 269
             with open(progress_path, "rb") as f:
@@ -938,8 +1125,20 @@ def _main(resources) -> int:
             stack_kw = dict(stacks=stacks, progress=(coef, thresholds))
             print(f"stacks={stacks} progress={progress_path} sha256={progress_sha256} "
                   f"(later layers = shared + per-stack delta, deltas start at 0)")
-        model = QATSharedNNUE(
-            total_features=kp.CANONICAL_SHARED_TOTAL,
+        if sfnn:   # Task 305 stage 2
+            try:
+                from .sfnn import QATSFNN
+            except ImportError:
+                from sfnn import QATSFNN
+            model = QATSFNN(feature_dim=args.feature_dim, fake_quant=qat_fake_quant, scale_cp=scale_cp,
+                            factorize=args.factorize, sparse_ft=args.sparse_ft,
+                            lazy_ft_adam=args.lazy_ft_adam,
+                            buckets=getattr(args, 'sfnn_buckets', 'k3k3')).to(device)
+            if hasattr(args, 'sfnn_buckets'):
+                print(f"sfnn_buckets={args.sfnn_buckets}")
+        else:
+          model = QATSharedNNUE(
+            total_features=hm_mod.HM_TOTAL if halfka_hm else kp.CANONICAL_SHARED_TOTAL,
             feature_dim=args.feature_dim,
             hidden_dim=args.hidden_dim,
             dropout=args.dropout,
@@ -951,10 +1150,11 @@ def _main(resources) -> int:
             hidden_dim2=args.hidden_dim2,
             lazy_ft_adam=args.lazy_ft_adam,
             **stack_kw,
+            **(dict(halfka_hm=True) if halfka_hm else {}),
         ).to(device)
-        total_features = kp.CANONICAL_SHARED_TOTAL
+        total_features = hm_mod.HM_TOTAL if halfka_hm else kp.CANONICAL_SHARED_TOTAL
         if args.factorize:
-            print(f"factorize=on ft_factor({kp.FEATURES_PER_KING},{args.feature_dim}) init 0, folded at export")
+            print(f"factorize=on ft_factor({model.ft_k},{args.feature_dim}) init 0, folded at export")
         print(f"model=QATSharedNNUE(BNNQ) shared EmbeddingBag({total_features},{args.feature_dim})"
               f"+ft_bias->ClippedReLU->concat({2 * args.feature_dim})->Linear->ClippedReLU->Linear->ClippedReLU->Linear(1) "
               f"hidden={model.hidden_dim}/{model.hidden_dim2} "
@@ -996,6 +1196,8 @@ def _main(resources) -> int:
             print("init_single_stack=on (shared part from the checkpoint, per-stack deltas 0)")
         else:
             check_progress(state, f"--init-weights {args.init_weights}")
+            if sfnn:
+                model.check_buckets(state, f"--init-weights {args.init_weights}")
             model.load_state_dict(state)
         print(f"init_weights={args.init_weights} (warm-start: loaded prior-gen weights before training)")
     if args.lazy_ft_adam:
@@ -1003,13 +1205,71 @@ def _main(resources) -> int:
             from .lazy_adam import LazyFTAdam
         except ImportError:
             from lazy_adam import LazyFTAdam
-        optimizer = LazyFTAdam(model, lr=args.lr, row_kernel=getattr(args, "lazy_ft_kernel", False))
+        fused_ft = getattr(args, "fused_ft", False)
+        if fused_ft and getattr(args, "lazy_ft_kernel", False):
+            parser.error("--fused-ft replaces --lazy-ft-kernel; give one of them")
+        if fused_ft and (device != "cuda" or not (args.factorize and model.fake_quant) or model.stacks > 1):
+            parser.error("--fused-ft needs CUDA, --factorize and fake quantization (and no stacks)")
+        if getattr(args, "ft_state_half", False) and not fused_ft:
+            parser.error("--ft-state-half needs --fused-ft")
+        optimizer = LazyFTAdam(model, lr=args.lr, row_kernel=getattr(args, "lazy_ft_kernel", False),
+                               fused_ft=fused_ft, half_state=getattr(args, "ft_state_half", False))
+        model.fused_ft = fused_ft       # Task 276: forward / backward / update as fused kernels (trainer/ft_fused.py)
+        model.fused_head = fused_ft and not getattr(model, "sfnn", False)   # and, for the plain wdl MSE objective, the
+        # later layers without autograd (Task 305: not SFNN's head, which stays on autograd)
+        if getattr(args, "sfnn_fused_tail", False):
+            if not (fused_ft and getattr(model, "sfnn", False)) or objective != "wdl" or args.wdl_weight > 0.0 \
+                    or args.wdl_power != 2.0 or args.row_weight:
+                parser.error("--sfnn-fused-tail needs --sfnn --fused-ft and the plain wdl MSE objective "
+                             "(no --wdl-weight, --wdl-power 2, no --row-weight)")
+            model.sfnn_fused_tail = True    # SFNN's product and stacks without autograd (the sfnn_tail module)
+            print("sfnn_fused_tail=on")
+        if hasattr(args, "ft_warps"):
+            try:
+                warps = [int(x) for x in args.ft_warps.split(",")]
+            except ValueError:
+                warps = []
+            if not fused_ft or len(warps) != 4 or any(w not in (1, 2, 4, 8, 16, 32) for w in warps):
+                parser.error("--ft-warps needs --fused-ft and four powers of two up to 32 (table,bag,adam,head)")
+            try:
+                from . import ft_fused as _ftf
+            except ImportError:
+                import ft_fused as _ftf
+            _ftf._W[:] = warps
+            print(f"ft_warps={','.join(map(str, warps))}")
+        if hasattr(args, "ft_half_scales") or hasattr(args, "ft_half_clip_every"):
+            try:
+                from . import ft_fused as _ftf
+            except ImportError:
+                import ft_fused as _ftf
+            before = (_ftf.HALF_M_SCALE, _ftf.HALF_V_SCALE)
+            scales = apply_half_scales(args, _ftf)
+            if scales is not None:      # put the module's scales back when this run ends (code review r1)
+                resources.callback(setattr, _ftf, "HALF_V_SCALE", before[1])
+                resources.callback(setattr, _ftf, "HALF_M_SCALE", before[0])
+                print(f"ft_half_scales={scales[0]},{scales[1]}")
+            if hasattr(args, "ft_half_clip_every"):
+                every, inner = args.ft_half_clip_every, optimizer.step
+
+                def step_with_clip_log(_self, *a, **k):    # Task 324: reads the state after the update only
+                    r = inner(*a, **k)
+                    st = optimizer.lazy_state
+                    if st["step"] % every == 0 and "exp_avg" in st:
+                        c = half_clip_counts(st, _ftf.HALF_M_SCALE, _ftf.HALF_V_SCALE)
+                        print(f"FT_HALF_CLIP updates={st['step']} " + " ".join(f"{k2}={v2:.6g}" if isinstance(v2, float)
+                                                                                 else f"{k2}={v2}" for k2, v2 in c.items()),
+                              flush=True)
+                    return r
+
+                # a bound method, as torch's LR schedulers expect of optimizer.step (they read its __func__)
+                optimizer.step = types.MethodType(step_with_clip_log, optimizer)
         if getattr(args, "lazy_ft_kernel", False):
             if device != "cuda" or not (args.factorize and model.fake_quant):
                 parser.error("--lazy-ft-kernel needs CUDA, --factorize and fake quantization")
             model.table_kernel = True   # Task 271: the touched-row table as one kernel too (trainer/ft_kernels.py)
         print("lazy_ft_adam=on (global-step bias correction; factorizer stays dense)"
-              + (" row_kernel=on" if getattr(args, "lazy_ft_kernel", False) else ""))
+              + (" row_kernel=on" if getattr(args, "lazy_ft_kernel", False) else "")
+              + (" fused_ft=on" if fused_ft else "") + (" ft_state_half=on" if getattr(args, "ft_state_half", False) else ""))
     else:
         optimizer = (torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
                      if args.fused_adam else
@@ -1102,6 +1362,9 @@ def _main(resources) -> int:
             run_identity.pop('lazy_ft_adam')
         for key in ('resume', 'checkpoint_minutes', 'stop_file'):
             run_identity.pop(key)
+        run_identity.pop('chunk_ahead', None)          # Task 276: when a chunk is loaded, not what is trained
+        run_identity.pop('checkpoint_on_timer', None)  # Task 276: when the state is written, not what is trained
+        run_identity.pop('ft_half_clip_every', None)   # Task 324: what is logged, not what is trained
         run_identity.pop('lazy_ft_kernel', None)  # Task 271: same bits either way, so a run may switch on resume
         run_identity['manifest_sha256'] = manifest.identity if manifest is not None else None
         if stacks > 1:   # Task 269: the file's content, not only its path (already in the arguments)
@@ -1132,8 +1395,8 @@ def _main(resources) -> int:
                 from multi_cache import file_stamp
             run_identity['decoder_stamp'] = file_stamp(stream.binary)
         if val_psv:
-            vp, vlo, vhi = psv_stream.parse_range(val_psv)
-            run_identity['val_psv_stamp'] = dict(source=file_stamp(vp), lo=vlo, hi=vhi)
+            vp, vlo, vhi = psv_stream.parse_range(val_psv) if val_range is None else val_range
+            run_identity['val_psv_stamp'] = dict(source=stream.source_stamp(vp), lo=vlo, hi=vhi)
         if args.row_mask or args.row_weight:
             try:
                 from .multi_cache import file_stamp
@@ -1141,6 +1404,7 @@ def _main(resources) -> int:
                 from multi_cache import file_stamp
             run_identity['selection_stamps'] = [file_stamp(p) for p in (args.row_mask, args.row_weight) if p]
 
+    fast_options = fast_options_of(args)
     resume = None
     if args.resume and os.path.exists(state_path):
         # CPU: the generator states must be CPU ByteTensors; load_state_dict moves the
@@ -1151,7 +1415,10 @@ def _main(resources) -> int:
         if args.manifest or args.max_steps is not None or psv_arg is not None or val_psv or update_schedule:
             if resume.get('run_identity') != run_identity:
                 raise ValueError("resume arguments or manifest changed")
+        check_fast_options(resume, fast_options)
         check_progress(resume["model"], f"--resume {state_path}")
+        if sfnn:
+            model.check_buckets(resume["model"], f"--resume {state_path}")
         model.load_state_dict(resume["model"])
         optimizer.load_state_dict(resume["optimizer"])
         if args.fused_adam:
@@ -1202,6 +1469,8 @@ def _main(resources) -> int:
         if args.async_loss and isinstance(loss_so_far, torch.Tensor):
             loss_so_far = loss_so_far.item()
         extra_state = {"updates": updates, "run_identity": run_identity} if run_identity is not None else {}
+        if fast_options is not None:
+            extra_state['fast_options'] = fast_options
         if chunk_paths or psv_arg is not None or update_schedule or val_psv:
             extra_state.update(rng=chunked_cache.rng_state(device))
         if chunks is not None:
@@ -1381,6 +1650,14 @@ def _main(resources) -> int:
     }
     if args.hidden_dim2 is not None:  # Task 149: old configurations retain their shape.
         config["hidden_dim2"] = args.hidden_dim2
+    if halfka_hm:   # Task 305: the exporter (experiments/net_shape/export_shapes.py) builds the model from this
+        config.update(halfka_hm=True, arch="QATSharedNNUE(BNNQ) on HalfKA_hm2 (Task 305): shared HalfKP data, "
+                      "collapse map to 73305 HalfKA_hm2 rows + king pair codes")
+    if getattr(args, 'sfnn', False):   # Task 305 stage 2: experiments/net_shape/export_sfnn.py reads this
+        config.update(sfnn=True, arch=f"QATSFNN (Task 305): HalfKA_hm2 {args.feature_dim}x2 product FT, 9 king-rank "
+                      "stacks, 16 -> 30 -> 32 -> 1 with the skip (YaneuraOu SFNN without PSQT)")
+        if hasattr(args, 'sfnn_buckets'):   # Task 337 (absent = k3k3)
+            config.update(sfnn_buckets=args.sfnn_buckets)
     if stacks > 1:  # Task 269: export reads the stacks and checks the progress file against this hash.
         config.update(stacks=stacks, progress=progress_path, progress_sha256=progress_sha256)
     with open(os.path.join(out_dir, "model_config.json"), "w", encoding="utf-8") as f:
@@ -1403,6 +1680,8 @@ def _main(resources) -> int:
         summary.update(n_train=sum(m.rows for m in chunks), chunks=run_identity['chunks'], chunk_order='fixed')
     if val_psv:
         summary['val_psv'] = val_psv
+    if block_arg is not None:
+        summary['psv_block_stamps'] = stream.block_summary()
     if val_every:
         summary['val_every_chunks'] = val_every
     if update_schedule:

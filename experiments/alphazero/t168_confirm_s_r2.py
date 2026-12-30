@@ -18,7 +18,7 @@ def main():
     env = dict(os.environ, PYTHONPATH=str(_repo))
     cs = {"conf168": std_frame.spaced_set(20294000)}
     out, failures = {}, []
-    for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+    for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
         b, f1 = std_frame.measure_sets(BASE, env, sets=cs, which=which)
         c, f2 = std_frame.measure_sets(CAND, env, sets=cs, which=which)
         t, per, _ps, f3 = std_frame.delta_sets(c, b, f"confirm {label} ({CAND} - {BASE})")

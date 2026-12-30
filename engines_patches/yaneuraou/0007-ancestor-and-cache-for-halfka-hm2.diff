@@ -1,0 +1,120 @@
+diff -ruN ABCDE/source/eval/nnue/nnue_feature_transformer.h ABCDEhm2/source/eval/nnue/nnue_feature_transformer.h
+--- ABCDE/source/eval/nnue/nnue_feature_transformer.h
++++ ABCDEhm2/source/eval/nnue/nnue_feature_transformer.h
+@@ -21,6 +21,8 @@
+ #include <type_traits>
+ #include <atomic>
+ #include <memory>
++#include "features/half_kp.h"
++#include "features/half_ka_hm2.h"
+ 
+ namespace YaneuraOu {
+ namespace Eval::NNUE {
+@@ -548,9 +550,10 @@
+ 	// Returns false (caller does a full refresh) when there is none, or a null move / root is on the way.
+ 	bool update_from_ancestor(const Position& pos) const {
+ 		static_assert(kRefreshTriggers.size() == 1);
+-		// binbo: the index rule below is HalfKP<kFriend>'s (no mirroring); other feature sets must not take this path (review 1, middle)
+-		static_assert(std::is_same_v<RawFeatures, Features::FeatureSet<Features::HalfKP<Features::Side::kFriend>>>,
+-		              "update_from_ancestor / refresh_from_cache assume HalfKP<kFriend>");
++		// binbo: the index rule (binbo_index) is HalfKP<kFriend>'s or HalfKA_hm2<kFriend>'s; other feature sets must not
++		// take this path (review 1, middle; the HalfKA_hm2 port, Task 305)
++		static_assert(kBinboHalfKP || kBinboHalfKAhm2,
++		              "update_from_ancestor / refresh_from_cache assume HalfKP<kFriend> or HalfKA_hm2<kFriend>");
+ 		constexpr int kMaxBack = 4;
+ 		StateInfo* now = pos.state();
+ 		const StateInfo* chain[kMaxBack];
+@@ -596,7 +599,8 @@
+ 				refresh_from_cache(pos, perspective, accumulator.accumulation[perspective][0]);
+ 				continue;
+ 			}
+-			// same index rule as HalfKP<kFriend>::AppendChangedIndices with the current king square (it did not move)
++			// same index rule as the feature set's AppendChangedIndices with the current king square (it did not move;
++			// HalfKA_hm2: so its mirroring is the same over the whole chain, and the other king is a feature like a piece)
+ 			const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
+ 			const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
+ 			IndexType subs[2 * kMaxBack], adds[2 * kMaxBack];
+@@ -604,9 +608,9 @@
+ 			for (int k = n - 1; k >= 0; --k) {
+ 				const auto& dp = chain[k]->dirtyPiece;
+ 				for (int i = 0; i < dp.dirty_num; ++i) {
+-					if (dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;
+-					subs[ns++] = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]);
+-					adds[na++] = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]);
++					if (kBinboHalfKP && dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;   // HalfKP: kings are not features
++					subs[ns++] = binbo_index(sq_k, static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
++					adds[na++] = binbo_index(sq_k, static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
+ 				}
+ 			}
+ 			apply_changes(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], subs, ns, adds, na);
+@@ -645,10 +649,36 @@
+ #endif
+ 	}
+ 
++	// binbo: the feature set (HalfKP<kFriend> or HalfKA_hm2<kFriend>), its features per perspective, and its index of
++	// BonaPiece p for the perspective whose king is on sq_k (HalfKP::MakeIndex / HalfKA_hm2::MakeIndex, re-stated:
++	// HalfKA_hm2 mirrors a king on files 6-9 and the board pieces with it, hands not, and puts the enemy king on
++	// the friend king's plane).
++	static constexpr bool kBinboHalfKP =
++		std::is_same_v<RawFeatures, Features::FeatureSet<Features::HalfKP<Features::Side::kFriend>>>;
++	static constexpr bool kBinboHalfKAhm2 =
++		std::is_same_v<RawFeatures, Features::FeatureSet<Features::HalfKA_hm2<Features::Side::kFriend>>>;
++	static constexpr int kBinboPieces = kBinboHalfKP ? int(PIECE_NUMBER_KING) : int(PIECE_NUMBER_NB);
++	static IndexType binbo_index(Square sq_k, BonaPiece p) {
++		if constexpr (kBinboHalfKP) {
++			return static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<IndexType>(p);
++		} else {
++			if (sq_k >= SQ_61) {
++				sq_k = Mir(sq_k);
++				if (p >= fe_hand_end) {
++					const IndexType piece_index = (p - fe_hand_end) / SQ_NB;
++					const Square sq_p = Mir(static_cast<Square>((p - fe_hand_end) % SQ_NB));
++					p = static_cast<BonaPiece>(fe_hand_end + piece_index * static_cast<IndexType>(SQ_NB) + sq_p);
++				}
++			}
++			return static_cast<IndexType>(e_king) * static_cast<IndexType>(sq_k)
++			     + static_cast<IndexType>(p >= e_king ? p - SQ_NB : p);
++		}
++	}
++
+ 	// binbo: per-thread cache of (perspective, king square) -> accumulator and the piece list it was built from.
+ 	struct alignas(kCacheLineSize) RefreshEntry {
+ 		BiasType acc[kHalfDimensions];
+-		BonaPiece pieces[PIECE_NUMBER_KING];
++		BonaPiece pieces[kBinboPieces];
+ 		const FeatureTransformer* owner;
+ 		std::uint32_t loads;
+ 	};
+@@ -662,7 +692,6 @@
+ 		const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
+ 		RefreshEntry& e = table[int(perspective) * int(SQ_NB) + int(sq_k)];
+ 		const std::uint32_t loads = binbo_param_loads.load(std::memory_order_relaxed);
+-		const IndexType base = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k);
+ #if defined(VECTOR)
+ 		constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
+ 		auto acc = reinterpret_cast<vec_t*>(e.acc);
+@@ -678,19 +707,19 @@
+ 		auto add = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] += weights_[kHalfDimensions * index + j]; };
+ 		auto sub = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] -= weights_[kHalfDimensions * index + j]; };
+ #endif
+-		IndexType subs[PIECE_NUMBER_KING], adds[PIECE_NUMBER_KING];
++		IndexType subs[kBinboPieces], adds[kBinboPieces];
+ 		int ns = 0, na = 0;
+ 		if (e.owner != this || e.loads != loads) {
+-			for (int i = 0; i < PIECE_NUMBER_KING; ++i) adds[na++] = base + pieces[i];
++			for (int i = 0; i < kBinboPieces; ++i) adds[na++] = binbo_index(sq_k, pieces[i]);
+ 			apply_changes(e.acc, biases_, subs, 0, adds, na);
+ 			std::memcpy(e.pieces, pieces, sizeof(e.pieces));
+ 			e.owner = this;
+ 			e.loads = loads;
+ 		} else {
+-			for (int i = 0; i < PIECE_NUMBER_KING; ++i)
++			for (int i = 0; i < kBinboPieces; ++i)
+ 				if (e.pieces[i] != pieces[i]) {
+-					subs[ns++] = base + e.pieces[i];
+-					adds[na++] = base + pieces[i];
++					subs[ns++] = binbo_index(sq_k, e.pieces[i]);
++					adds[na++] = binbo_index(sq_k, pieces[i]);
+ 					e.pieces[i] = pieces[i];
+ 				}
+ 			apply_changes(e.acc, e.acc, subs, ns, adds, na);

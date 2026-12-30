@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 import warnings
@@ -148,6 +149,29 @@ def source_stamp(source, split):
     return dict(path=str(path), size=st.st_size, mtime_ns=st.st_mtime_ns, head_sha256=head, tail_sha256=tail)
 
 
+def _moved_root():
+    """(old, new): the data root's path before 11/19 and where it lives now, when the root is a symlink
+    (~/binbo-shogi-data -> another disk); None when it is a real directory."""
+    old = Path(os.environ.get("DATA_ROOT", Path.home() / "binbo-shogi-data")).absolute()
+    return (str(old), str(old.resolve())) if old.is_symlink() else None
+
+
+def same_stamp(saved, current):
+    """A stamp saved earlier matches the stamp taken now: every field equal, except that a saved path under the data
+    root's old location may stand for the same path under its new location. Only that one prefix is rewritten;
+    nothing else is resolved, so a file replaced by a symlink to other content still fails (11/19, Task 282: the
+    data root became a symlink to the new SSD; gpt-6.2-sol 2nd round asked to limit the rewrite to that move)."""
+    if not isinstance(saved, dict) or not isinstance(current, dict) or set(saved) != set(current):
+        return False
+    if saved == current:
+        return True
+    moved = _moved_root()
+    p = saved.get("path")
+    if moved is None or not isinstance(p, str) or not p.startswith(moved[0] + "/"):
+        return False
+    return {**saved, "path": moved[1] + p[len(moved[0]):]} == current
+
+
 def stamp(output):
     """Task 135 (review): add source stamps to a manifest written before stamps existed, after
     re-hashing the whole source stream and checking it against the recorded source_sha256."""
@@ -209,14 +233,14 @@ class CompactCache:
         meta = json.loads((directory / "compact.json").read_text())
         if meta["format"] != FORMAT:
             raise ValueError("unsupported compact format")
-        if source is not None and Path(source).resolve() != Path(meta["source"]):
+        if source is not None and Path(source).resolve() != Path(meta["source"]).resolve():
             raise ValueError("compact cache belongs to a different source cache")
         info = meta["splits"][split]
         if info["mismatches"] or info["source_sha256"] != info["decoded_sha256"]:
             raise ValueError("compact cache was not verified")
         if "source_stamp" not in info:
             raise ValueError(f"{directory}: no source stamp; run python -m trainer.compact_cache --stamp {directory}")
-        if source_stamp(meta["source"], split) != info["source_stamp"]:
+        if not same_stamp(info["source_stamp"], source_stamp(meta["source"], split)):
             raise ValueError(f"{split}: the source cache changed after conversion; convert again")
         self.device = torch.device(device)
         self.kings = _resident(directory / f"{split}_kings.npy", device, limit)

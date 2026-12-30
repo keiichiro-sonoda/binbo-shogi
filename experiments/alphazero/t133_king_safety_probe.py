@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Task 133: does the adopted eval underrate king danger? (diagnostic only, no training)
 
-Motivation (2026-10-16/17): in a floodgate loss (game 4 vs Gokaku) binbo rated its attack at
+Motivation (2026-10-16/17): in a floodgate loss binbo rated its attack at
 +500..+970 while the opponent saw the position as roughly even, and was then mated; and binbo
 keeps its king near the centre far more often than strong engines (60 plies: >=3 files from the
-5th file 13% vs 43%, docs/denryusen7_prep.md). Hypothesis: the eval underrates the danger to the
+5th file 13% vs 43%, from notes not in the public repository). Hypothesis: the eval underrates the danger to the
 king of the side to move (or overrates attacks on the opponent's king).
 
 Method: take middlegame positions (plies 30..120 every 6) from (A) 176 floodgate games between

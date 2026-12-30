@@ -3,7 +3,7 @@
 mixed with the Suisho5 7.24M rows as in Tasks 181/184, from the adopted eval task184_S_MR (lr 1e-5, 2 epochs):
   R3M  = B3 (Task 185 self-play, 30% result premixed like Task 172) + P (Suisho5 7.24M)
   R3MR = B1 + B2 (the old self-play rounds, as in S_MR) + B3 + P
-Judged with the recalibrated yardsticks of Task 186 (std_frame.ANCHORS / CONFIRM_ANCHORS after its commit):
+Judged with the recalibrated yardsticks of Task 186 (std_frame.ANCHORS / CONFIRM_ANCHORS after its commit, at the time):
 primary pooled 3 sets, arm - S_MR; CI low > 0 -> confirm the best on conf187 (spaced_set(20300000)) with the routine
 anchors and micro; both pooled point estimates positive -> ADOPT_CANDIDATE. Judging on the Xeon (xeon_frame) unless
 it is busy for long; the 14700KF stays free for the event pass-through test.
@@ -95,7 +95,7 @@ def main():
         if failures:
             raise RuntimeError(f"export gate failed: {failures}")
         names[arm] = name
-    print(f"T187_ANCHORS {std_frame.ANCHORS} confirm={std_frame.CONFIRM_ANCHORS}", flush=True)
+    print(f"T187_ANCHORS {std_frame.ANCHORS_TASK203} confirm={std_frame.CONFIRM_ANCHORS_TASK203}", flush=True)
     base, bad = xeon_frame.remote_measure_sets(BASE)
     failures, results = list(bad), {}
     for arm, name in names.items():
@@ -110,7 +110,7 @@ def main():
     if ok and not failures:
         best = max(ok, key=lambda n: results[n]["pooled"]["delta_elo"])
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             got = parallel({"base": lambda w=which: xeon_frame.remote_measure_sets(BASE, sets=CONF, which=w),
                             "cand": lambda w=which: xeon_frame.remote_measure_sets(best, sets=CONF, which=w)})
             (cb, b1), (cc, b2) = got["base"], got["cand"]

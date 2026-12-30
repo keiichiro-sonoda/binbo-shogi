@@ -41,7 +41,7 @@ PRE-REGISTERED (committed locally before the run; results never seen):
     engines think at once on a 28-thread idle machine; both arms alternate
     colours inside every worker, so any frequency effect is symmetric.
   * clock rule (data-independent): if the match cannot start by 22:00 JST the
-    workers run 150 games each (600 total) so the verdict still lands today.
+    workers run 150 games each (600 total).
   * hard gates (all before any Elo is seen): sign oracle at S=32 (099),
     per-shard gikou==cache alignment assert (084/098), the raw head reproducing
     Task 098's int16 raw labels on every scored row (a wiring gate: >= 50%

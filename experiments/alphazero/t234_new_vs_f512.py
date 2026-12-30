@@ -35,8 +35,8 @@ import t219_wide as w  # noqa: E402
 NEW = "task233_F512_new"
 OLD = "task219_F512"
 SETS = {f"conf234{c}": std_frame.spaced_set(20334000 + 1000 * i) for i, c in enumerate("abcdef")}
-ANCHORS = {**std_frame.ANCHORS, **std_frame.CONFIRM_ANCHORS}   # tanuki 56k, aoba 20k, micro 22k
-ROUTINE = tuple(std_frame.ANCHORS)
+ANCHORS = {**std_frame.ANCHORS_TASK203, **std_frame.CONFIRM_ANCHORS_TASK203}   # tanuki 56k, aoba 20k, micro 22k
+ROUTINE = tuple(std_frame.ANCHORS_TASK203)
 GAMES = std_frame.CHUNK * sum(len(s) for s in SETS.values()) * len(ANCHORS)   # 14,400 per arm
 
 
@@ -138,8 +138,8 @@ def decide(logs):
 
 def selftest(logs):
     """decide's arithmetic on Task 233's routine frames: F512_new - F512 on s280-s282 = +13.4 [-2.1, +28.8]."""
-    c = checked_frames(logs, NEW, std_frame.SEED_SETS, std_frame.ANCHORS)
-    b = checked_frames(logs, OLD, std_frame.SEED_SETS, std_frame.ANCHORS)
+    c = checked_frames(logs, NEW, std_frame.SEED_SETS, std_frame.ANCHORS_TASK203)
+    b = checked_frames(logs, OLD, std_frame.SEED_SETS, std_frame.ANCHORS_TASK203)
     total, _per, _ps = compare(c, b, "selftest s280-s282")
     got = (round(total["delta_elo"], 1), round(total["ci95"][0], 1), round(total["ci95"][1], 1))
     if got != (13.4, -2.1, 28.8):

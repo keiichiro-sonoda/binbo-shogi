@@ -1,6 +1,8 @@
 # Task 237: 枝刈り・削減の規則が働く深さを数えて, 対局なしで「浅く合わせて移るか」を予想する (計測と予想の記録)
 
-日付: 2026-11-02 00:43 (予想の決め方を先に書いた。数字は計測のあとに足す)。計測用のビルドは `tools/tune/make_instrument_source.py`, 集計は `experiments/alphazero/t237_profiles.py`。計画 `docs/search_tuning_plan.md` の案 3。
+日付: 2026-11-02 00:43 (予想の決め方を先に書いた。数字は計測のあとに足す)。計測用のビルドの道具 `make_instrument_source.py` は公開していない。集計は `experiments/alphazero/t237_profiles.py`。計画 `docs/search_tuning_plan.md` の案 3。
+
+**使ったデータとライセンス**: 新しい学習はしていない (読みの数え上げだけ)。評価関数 F512 は, 公開の教師データ `nodchip/shogi_suisho5_depth9` (Hugging Face, MIT, 確かめた) で学んだ土台に, binbo の自己対局と同じ公開データの検証用で仕上げをかけたもの。局面は Task 236 の局面 (binbo の自己対局から取った)。エンジンはやねうら王 (GPL-3.0) の改変。出どころの正本は `docs/USED_COMPONENTS.md`。
 
 ## 目的 (今の研究の目的に当てはめて)
 - 再現したい正解: Task 235 の対局で測る「浅い最適が深くでも成り立つか」(高い方法, 45,000 局)。

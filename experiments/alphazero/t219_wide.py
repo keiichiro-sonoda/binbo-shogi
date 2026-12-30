@@ -78,7 +78,7 @@ def chunk_list(name, div=1, sets=None, which=None, cand_nodes=None, prefix_tag=N
     repo, data, logs, binbo, yane, anchors = std_frame.paths()
     cand_nodes = cand_nodes or std_frame.NODES // div
     sets = sets or std_frame.SEED_SETS
-    which = which or std_frame.ANCHORS
+    which = which or std_frame.ANCHORS_TASK203
     small = [] if div == 1 else ["--a-opt", "USI_Hash=64"]
     small_b = [] if div == 1 else ["--b-opt", "USI_Hash=64"]
     out = []
@@ -101,7 +101,7 @@ def frames(logs, name, prefix_tag="", fields=False, div=1, which=None):
     import t221_hash
     out = {}
     for set_name, seeds in std_frame.SEED_SETS.items():
-        for anchor, nodes in (which or std_frame.ANCHORS).items():
+        for anchor, nodes in (which or std_frame.ANCHORS_TASK203).items():
             paths = std_frame.tsv_names(logs, name, anchor, std_frame.FV_DEFAULT, seeds, prefix_tag + set_name,
                                         nodes // div)
             if not all(t106.complete(t) for t in paths):

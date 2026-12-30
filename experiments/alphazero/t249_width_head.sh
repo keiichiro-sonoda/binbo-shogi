@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Task 249: t249_width_head.py を E コアで回す (事前の書き付けは reports/night_2026-11-04.md)。
+# Task 249: t249_width_head.py を E コアで回す (事前の書き付けは夜の日誌 (公開していない), 結果は reports/task249_internals.md)。
 # 起動: scripts/detached.sh t249_width_head bash experiments/alphazero/t249_width_head.sh
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"

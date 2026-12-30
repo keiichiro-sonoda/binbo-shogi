@@ -29,7 +29,7 @@ import t219_wide as w  # noqa: E402
 
 MUL = 4
 NODES = MUL * std_frame.NODES
-X4 = {a: MUL * n for a, n in std_frame.ANCHORS.items()}
+X4 = {a: MUL * n for a, n in std_frame.ANCHORS_TASK203.items()}
 PREFIX = "X4"
 WIDE, BASE = w.FINISHED, "task205_F204"
 R_CAP = w.R_LOCAL_TASK198

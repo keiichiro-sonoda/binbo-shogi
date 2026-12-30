@@ -28,7 +28,7 @@ import t229_prod_ratio as t229  # noqa: E402
 
 MUL = 8
 NODES = MUL * std_frame.NODES
-X8 = {a: MUL * n for a, n in std_frame.ANCHORS.items()}
+X8 = {a: MUL * n for a, n in std_frame.ANCHORS_TASK203.items()}
 PREFIX = "X8"
 WIDE, BASE = w.FINISHED, "task205_F204"
 GAMES = 4_800

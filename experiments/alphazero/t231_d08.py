@@ -152,7 +152,7 @@ def play_local(names, div):
 def frames(logs, name, prefix, div):
     """{set: {anchor: rows}}; stops on illegal / engine-failure / error games or a frame that is not 800 games
     (t229.checked_frames, Codex review 10/30)."""
-    return t229.checked_frames(logs, name, prefix, which={a: n // div for a, n in std_frame.ANCHORS.items()})
+    return t229.checked_frames(logs, name, prefix, which={a: n // div for a, n in std_frame.ANCHORS_TASK203.items()})
 
 
 def delta(logs, a, b, prefix, div, label):
@@ -166,7 +166,7 @@ def delta(logs, a, b, prefix, div, label):
 
 def pairs(logs, name):
     fr = frames(logs, name, "", 1)
-    rows = [r for s in std_frame.SEED_SETS for a in std_frame.ANCHORS for r in fr[s][a]]
+    rows = [r for s in std_frame.SEED_SETS for a in std_frame.ANCHORS_TASK203 for r in fr[s][a]]
     return np.array([r["score"] for r in rows]).reshape(-1, 2).mean(axis=1), [(r["opening"], r["color"]) for r in rows]
 
 

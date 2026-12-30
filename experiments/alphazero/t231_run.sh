@@ -3,7 +3,8 @@
 #   GPU line   speed -> precheck -> base/finish s1 -> (stage 2 models ahead of time) base/finish n2, s2; CPU 12-15
 #   judge line l8 s1 -> full s1 -> decide1 -> full n2 -> full s2 -> decide2; t231_d08.py puts its games on CPU
 #              0-11 and 16-27 at nice 19 (the author's exception to the local 4-game rule, 10/30 night)
-# pin_trainer.sh would move the games to the E-cores, so the caller stops it first; this script restarts it at the end.
+# The CPU-pinning helper pin_trainer.sh (not published) would move the games to the E-cores, so the caller stops it first;
+# this script restarts it at the end (without the helper that line only writes an error to its log).
 # Launch: scripts/detached.sh t231 bash experiments/alphazero/t231_run.sh
 set -u
 cd "$(dirname "$0")/../.."

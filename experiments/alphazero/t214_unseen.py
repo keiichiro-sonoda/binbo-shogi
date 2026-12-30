@@ -102,7 +102,7 @@ def main():
     adopt = "KEEP F204"
     if not failures and results[f"{best}-F204"]["pooled"]["ci95"][0] > 0:
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             pair = parallel({"cand": lambda w=which: xeon_frame.remote_measure_sets(best, sets=CONF, which=w),
                              "base": lambda w=which: xeon_frame.remote_measure_sets(CAND, sets=CONF, which=w)})
             (cc, b1), (cb, b2) = pair["cand"], pair["base"]

@@ -1,0 +1,107 @@
+diff -ruN AB/source/eval/nnue/nnue_feature_transformer.h ABC/source/eval/nnue/nnue_feature_transformer.h
+--- AB/source/eval/nnue/nnue_feature_transformer.h	2026-11-26 05:27:27.964200544 +0900
++++ ABC/source/eval/nnue/nnue_feature_transformer.h	2026-11-26 05:27:27.991200719 +0900
+@@ -19,6 +19,8 @@
+ #include <algorithm>  // std::clamp
+ #include <cstring>  // std::memset()
+ #include <type_traits>
++#include <atomic>
++#include <memory>
+ 
+ namespace YaneuraOu {
+ namespace Eval::NNUE {
+@@ -125,6 +127,9 @@
+ 
+ // Input feature converter
+ // 入力特徴量変換器
++// binbo: counts parameter loads in this process (invalidates the per-thread refresh cache)
++inline std::atomic<std::uint32_t> binbo_param_loads{0};
++
+ class FeatureTransformer {
+    private:
+ 	// Number of output dimensions for one side
+@@ -178,6 +183,7 @@
+ 	// Read network parameters
+ 	// パラメータを読み込む
+ 	Tools::Result ReadParameters(std::istream& stream) {
++		binbo_param_loads.fetch_add(1);
+ #if defined(USE_ELEMENT_WISE_MULTIPLY)
+ 		read_leb_128<BiasType>(stream, biases_, kHalfDimensions);
+ 		read_leb_128<WeightType>(stream, weights_, kHalfDimensions * kInputDimensions);
+@@ -566,9 +572,6 @@
+ 			for (int i = 0; i < dp.dirty_num; ++i)
+ 				if (dp.pieceNo[i] >= PIECE_NUMBER_KING) need_refresh[dp.pieceNo[i] - PIECE_NUMBER_KING] = true;
+ 		}
+-		Features::IndexList active_indices[2];
+-		if (need_refresh[BLACK] || need_refresh[WHITE])
+-			RawFeatures::AppendActiveIndices(pos, kRefreshTriggers[0], active_indices);
+ 		for (Color perspective : {BLACK, WHITE}) {
+ #if defined(VECTOR)
+ 			constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
+@@ -590,8 +593,7 @@
+ 			};
+ #endif
+ 			if (need_refresh[perspective]) {
+-				std::memcpy(accumulator.accumulation[perspective][0], biases_, kHalfDimensions * sizeof(BiasType));
+-				for (const auto index : active_indices[perspective]) add(index);
++				refresh_from_cache(pos, perspective, accumulator.accumulation[perspective][0]);
+ 				continue;
+ 			}
+ 			std::memcpy(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], kHalfDimensions * sizeof(BiasType));
+@@ -612,6 +614,56 @@
+ 		return true;
+ 	}
+ 
++	// binbo: per-thread cache of (perspective, king square) -> accumulator and the piece list it was built from.
++	struct alignas(kCacheLineSize) RefreshEntry {
++		BiasType acc[kHalfDimensions];
++		BonaPiece pieces[PIECE_NUMBER_KING];
++		const FeatureTransformer* owner;
++		std::uint32_t loads;
++	};
++	void refresh_from_cache(const Position& pos, Color perspective, BiasType* out) const {
++		thread_local std::unique_ptr<RefreshEntry[]> table;
++		if (!table) {
++			table.reset(new RefreshEntry[int(COLOR_NB) * int(SQ_NB)]);
++			for (int k = 0; k < int(COLOR_NB) * int(SQ_NB); ++k) table[k].owner = nullptr;
++		}
++		const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
++		const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++		RefreshEntry& e = table[int(perspective) * int(SQ_NB) + int(sq_k)];
++		const std::uint32_t loads = binbo_param_loads.load(std::memory_order_relaxed);
++		const IndexType base = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k);
++#if defined(VECTOR)
++		constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
++		auto acc = reinterpret_cast<vec_t*>(e.acc);
++		auto add = [&](IndexType index) {
++			auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * index]);
++			for (IndexType j = 0; j < kNumChunks; ++j) acc[j] = vec_add_16(acc[j], column[j]);
++		};
++		auto sub = [&](IndexType index) {
++			auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * index]);
++			for (IndexType j = 0; j < kNumChunks; ++j) acc[j] = vec_sub_16(acc[j], column[j]);
++		};
++#else
++		auto add = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] += weights_[kHalfDimensions * index + j]; };
++		auto sub = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] -= weights_[kHalfDimensions * index + j]; };
++#endif
++		if (e.owner != this || e.loads != loads) {
++			std::memcpy(e.acc, biases_, kHalfDimensions * sizeof(BiasType));
++			for (int i = 0; i < PIECE_NUMBER_KING; ++i) add(base + pieces[i]);
++			std::memcpy(e.pieces, pieces, sizeof(e.pieces));
++			e.owner = this;
++			e.loads = loads;
++		} else {
++			for (int i = 0; i < PIECE_NUMBER_KING; ++i)
++				if (e.pieces[i] != pieces[i]) {
++					sub(base + e.pieces[i]);
++					add(base + pieces[i]);
++					e.pieces[i] = pieces[i];
++				}
++		}
++		std::memcpy(out, e.acc, kHalfDimensions * sizeof(BiasType));
++	}
++
+ 	// Calculate cumulative value using difference calculation
+ 	// 差分計算を用いて累積値を計算する
+ 	void update_accumulator(const Position& pos) const {

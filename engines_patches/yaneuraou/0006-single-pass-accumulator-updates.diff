@@ -1,0 +1,152 @@
+diff -ruN ABCD/source/eval/nnue/nnue_feature_transformer.h ABCDE/source/eval/nnue/nnue_feature_transformer.h
+--- ABCD/source/eval/nnue/nnue_feature_transformer.h	2026-11-26 05:27:28.017200887 +0900
++++ ABCDE/source/eval/nnue/nnue_feature_transformer.h	2026-11-26 05:27:28.044201062 +0900
+@@ -596,24 +596,55 @@
+ 				refresh_from_cache(pos, perspective, accumulator.accumulation[perspective][0]);
+ 				continue;
+ 			}
+-			std::memcpy(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], kHalfDimensions * sizeof(BiasType));
+ 			// same index rule as HalfKP<kFriend>::AppendChangedIndices with the current king square (it did not move)
+ 			const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
+ 			const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++			IndexType subs[2 * kMaxBack], adds[2 * kMaxBack];
++			int ns = 0, na = 0;
+ 			for (int k = n - 1; k >= 0; --k) {
+ 				const auto& dp = chain[k]->dirtyPiece;
+ 				for (int i = 0; i < dp.dirty_num; ++i) {
+ 					if (dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;
+-					sub(static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
+-					add(static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
++					subs[ns++] = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]);
++					adds[na++] = static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]);
+ 				}
+ 			}
++			apply_changes(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], subs, ns, adds, na);
+ 		}
+ 		accumulator.computed_accumulation = true;
+ 		accumulator.computed_score = false;
+ 		return true;
+ 	}
+ 
++	// binbo: dst = src - sum(w[subs]) + sum(w[adds]) in one pass over register tiles (int16, wraps: order-free).
++	// dst may equal src.
++	void apply_changes(BiasType* dst, const BiasType* src, const IndexType* subs, int ns, const IndexType* adds, int na) const {
++#if defined(VECTOR)
++		constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
++		// tile of 8 registers, or the largest of 4/2/1 that divides the width (review of D/E, middle)
++		constexpr IndexType kTile = kNumChunks % 8 == 0 ? 8 : kNumChunks % 4 == 0 ? 4 : kNumChunks % 2 == 0 ? 2 : 1;
++		auto d = reinterpret_cast<vec_t*>(dst);
++		auto s = reinterpret_cast<const vec_t*>(src);
++		for (IndexType t0 = 0; t0 < kNumChunks; t0 += kTile) {
++			vec_t r[kTile];
++			for (IndexType j = 0; j < kTile; ++j) r[j] = s[t0 + j];
++			for (int k = 0; k < ns; ++k) {
++				auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * subs[k]]) + t0;
++				for (IndexType j = 0; j < kTile; ++j) r[j] = vec_sub_16(r[j], column[j]);
++			}
++			for (int k = 0; k < na; ++k) {
++				auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * adds[k]]) + t0;
++				for (IndexType j = 0; j < kTile; ++j) r[j] = vec_add_16(r[j], column[j]);
++			}
++			for (IndexType j = 0; j < kTile; ++j) d[t0 + j] = r[j];
++		}
++#else
++		if (dst != src) std::memcpy(dst, src, kHalfDimensions * sizeof(BiasType));
++		for (int k = 0; k < ns; ++k) for (IndexType j = 0; j < kHalfDimensions; ++j) dst[j] -= weights_[kHalfDimensions * subs[k] + j];
++		for (int k = 0; k < na; ++k) for (IndexType j = 0; j < kHalfDimensions; ++j) dst[j] += weights_[kHalfDimensions * adds[k] + j];
++#endif
++	}
++
+ 	// binbo: per-thread cache of (perspective, king square) -> accumulator and the piece list it was built from.
+ 	struct alignas(kCacheLineSize) RefreshEntry {
+ 		BiasType acc[kHalfDimensions];
+@@ -647,20 +678,24 @@
+ 		auto add = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] += weights_[kHalfDimensions * index + j]; };
+ 		auto sub = [&](IndexType index) { for (IndexType j = 0; j < kHalfDimensions; ++j) e.acc[j] -= weights_[kHalfDimensions * index + j]; };
+ #endif
++		IndexType subs[PIECE_NUMBER_KING], adds[PIECE_NUMBER_KING];
++		int ns = 0, na = 0;
+ 		if (e.owner != this || e.loads != loads) {
+-			std::memcpy(e.acc, biases_, kHalfDimensions * sizeof(BiasType));
+-			for (int i = 0; i < PIECE_NUMBER_KING; ++i) add(base + pieces[i]);
++			for (int i = 0; i < PIECE_NUMBER_KING; ++i) adds[na++] = base + pieces[i];
++			apply_changes(e.acc, biases_, subs, 0, adds, na);
+ 			std::memcpy(e.pieces, pieces, sizeof(e.pieces));
+ 			e.owner = this;
+ 			e.loads = loads;
+ 		} else {
+ 			for (int i = 0; i < PIECE_NUMBER_KING; ++i)
+ 				if (e.pieces[i] != pieces[i]) {
+-					sub(base + e.pieces[i]);
+-					add(base + pieces[i]);
++					subs[ns++] = base + e.pieces[i];
++					adds[na++] = base + pieces[i];
+ 					e.pieces[i] = pieces[i];
+ 				}
++			apply_changes(e.acc, e.acc, subs, ns, adds, na);
+ 		}
++		(void)add; (void)sub;
+ 		std::memcpy(out, e.acc, kHalfDimensions * sizeof(BiasType));
+ 	}
+ 
+@@ -673,54 +708,13 @@
+ 			Features::IndexList removed_indices[2], added_indices[2];
+ 			bool                reset[2];
+ 			RawFeatures::AppendChangedIndices(pos, kRefreshTriggers[i], removed_indices, added_indices, reset);
++			static_assert(kRefreshTriggers.size() == 1);
+ 			for (Color perspective : {BLACK, WHITE}) {
+-#if defined(VECTOR)
+-				constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
+-				auto accumulation              = reinterpret_cast<vec_t*>(&accumulator.accumulation[perspective][i][0]);
+-#endif
+-				if (reset[perspective]) {
+-					if (i == 0) {
+-						std::memcpy(accumulator.accumulation[perspective][i], biases_,
+-						            kHalfDimensions * sizeof(BiasType));
+-					} else {
+-						std::memset(accumulator.accumulation[perspective][i], 0, kHalfDimensions * sizeof(BiasType));
+-					}
+-				} else {
+-					// Difference calculation for the feature amount changed from 1 to 0
+-					// 1から0に変化した特徴量に関する差分計算
+-					std::memcpy(accumulator.accumulation[perspective][i], prev_accumulator.accumulation[perspective][i],
+-					            kHalfDimensions * sizeof(BiasType));
+-					for (const auto index : removed_indices[perspective]) {
+-						const IndexType offset = kHalfDimensions * index;
+-#if defined(VECTOR)
+-						auto column = reinterpret_cast<const vec_t*>(&weights_[offset]);
+-						for (IndexType j = 0; j < kNumChunks; ++j) {
+-							accumulation[j] = vec_sub_16(accumulation[j], column[j]);
+-						}
+-#else
+-						for (IndexType j = 0; j < kHalfDimensions; ++j) {
+-							accumulator.accumulation[perspective][i][j] -= weights_[offset + j];
+-						}
+-#endif
+-					}
+-				}
+-				{
+-					// Difference calculation for features that changed from 0 to 1
+-					// 0から1に変化した特徴量に関する差分計算
+-					for (const auto index : added_indices[perspective]) {
+-						const IndexType offset = kHalfDimensions * index;
+-#if defined(VECTOR)
+-						auto column = reinterpret_cast<const vec_t*>(&weights_[offset]);
+-						for (IndexType j = 0; j < kNumChunks; ++j) {
+-							accumulation[j] = vec_add_16(accumulation[j], column[j]);
+-						}
+-#else
+-						for (IndexType j = 0; j < kHalfDimensions; ++j) {
+-							accumulator.accumulation[perspective][i][j] += weights_[offset + j];
+-						}
+-#endif
+-					}
+-				}
++				// binbo: one pass over register tiles (same sums as the original copy + per-feature passes)
++				const BiasType* src = reset[perspective] ? biases_ : prev_accumulator.accumulation[perspective][i];
++				apply_changes(accumulator.accumulation[perspective][i], src,
++				              removed_indices[perspective].begin(), reset[perspective] ? 0 : int(removed_indices[perspective].size()),
++				              added_indices[perspective].begin(), int(added_indices[perspective].size()));
+ 			}
+ 		}
+ 

@@ -8,6 +8,7 @@ contain Suisho positions; their val arrays are symlinks to our old 50k validatio
 import argparse
 import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import sys
@@ -67,6 +68,16 @@ def board_stats(b):
         result[label + "_enemy_r2"] = (enemy & (d <= 2)).sum()
         result[label + "_friend_r2"] = (friend & (d <= 2)).sum()
     return result
+
+
+def mask_opponent(path, me="binbo_t142"):
+    """The record's path (<start>_wdoor+<event>+<black>+<white>+<time>_<black>_<white>.csa) with the opponent's name
+    replaced by <opponent>."""
+    m = re.fullmatch(r"(.*wdoor\+[^+]+)\+([^+]+)\+([^+]+)\+(\d{14})_(.+)\.csa", path)
+    if not m or m[5] != f"{m[2]}_{m[3]}" or (m[2] == me) == (m[3] == me):
+        raise ValueError("unexpected record name")
+    b, w = (x if x == me else "<opponent>" for x in (m[2], m[3]))
+    return f"{m[1]}+{b}+{w}+{m[4]}_{b}_{w}.csa"
 
 
 def stats_rows(rows):
@@ -170,7 +181,7 @@ def main():
     assert game_rows, "No task142 CSA games"
     sets["floodgate"] = dict(rows=np.asarray(game_rows, dtype=np.int32), target=None,
                               game_ids=np.asarray(game_ids))
-    out["sets"]["floodgate"] = dict(n=len(game_rows), files=used, gamePly=summary(plies),
+    out["sets"]["floodgate"] = dict(n=len(game_rows), files=[mask_opponent(p) for p in used], gamePly=summary(plies),
                                       per_game_rows=np.bincount(game_ids).tolist())
     for name, s in sets.items():
         # All 8192 for train sets, 8192 fixed random rows for larger sets.

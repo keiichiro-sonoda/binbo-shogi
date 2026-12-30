@@ -71,8 +71,11 @@ def main():
     ap.add_argument("--amp", action="store_true", help="run the timed updates under torch.autocast (speed only)")
     ap.add_argument("--fused", action="store_true",
                     help="lazy Adam with its element-wise part compiled into one kernel (speed only, not bit-identical)")
-    ap.add_argument("--kernels", type=int, choices=(0, 1, 2), default=0,
-                    help="the trainer's --lazy-ft-kernel parts: 1 = the lazy Adam row kernel, 2 = also the table kernel")
+    ap.add_argument("--kernels", type=int, choices=(0, 1, 2, 3, 4, 5), default=0,
+                    help="the trainer's --lazy-ft-kernel parts: 1 = the lazy Adam row kernel, 2 = also the table kernel; "
+                         "3 = Task 276's fused FT path (backward + Adam in one kernel, not bit-identical)")
+    ap.add_argument("--dump", help="save the model's state and the lazy moments here after the timed updates (and skip the profiler)")
+    ap.add_argument("--no-profile", action="store_true")
     args = ap.parse_args()
     args.objective, args.wdl_lambda, args.scale_cp, args.clamp_cp = "wdl", 1.0, 600.0, 2000.0
     args.wdl_weight, args.cp_result_lambda, args.wdl_known_only = 0.0, 1.0, False
@@ -90,8 +93,11 @@ def main():
         model = QATSharedNNUE(feature_dim=args.feature_dim, hidden_dim=8, hidden_dim2=96, fake_quant=True,
                               tie_collapse_map=build_collapse_map(), factorize=True, sparse_ft=True,
                               lazy_ft_adam=True).to(dev)
-        opt = (FusedLazy if args.fused else LazyFTAdam)(model, lr=6e-5, **({"row_kernel": True} if args.kernels else {}))
-        model.table_kernel = args.kernels >= 2
+        kw = {"fused_ft": True, "half_state": args.kernels == 5} if args.kernels >= 3 else {"row_kernel": True} if args.kernels else {}
+        opt = (FusedLazy if args.fused else LazyFTAdam)(model, lr=6e-5, **kw)
+        model.table_kernel = args.kernels == 2
+        model.fused_ft = args.kernels >= 3
+        model.fused_head = args.kernels >= 4     # also the later layers without autograd (5: and float16 moments)
         gen = torch.Generator().manual_seed(271)
         crit = nn.MSELoss()
 
@@ -110,6 +116,12 @@ def main():
         dt = time.perf_counter() - t0
         print(f"T271_STEP amp={int(args.amp)} fused={int(args.fused)} kernels={args.kernels} fd={args.feature_dim} ms_per_step={dt / args.steps * 1e3:.3f} "
               f"updates_per_s={args.steps / dt:.1f} mean_loss={loss:.6f}", flush=True)
+        if args.dump:
+            state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            state.update({f"lazy_{k}": v.cpu() for k, v in opt.lazy_state.items() if torch.is_tensor(v)})
+            torch.save(state, args.dump)
+        if args.dump or args.no_profile:
+            return
         from torch.profiler import ProfilerActivity, profile
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
             run(order[(args.warmup + args.steps) * b:])

@@ -16,6 +16,7 @@ named std_<eval>_fv<fv>_... . Confirmation games on fresh seeds use another pref
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -25,7 +26,18 @@ import t106_filter as t106  # noqa: E402
 from t103_absolute import paired_series_delta  # noqa: E402
 
 NODES = 100_000
-ANCHORS = {"tanuki": 56_000, "aoba": 20_000}   # Task 203b (2026-10-27); reference eval task202_D16_new (0.632 / 0.666)
+# 2026-12-30: COCO is replaced by NAGISA_V4 and the node counts follow the adopted eval of 12/25. nagisa: the node count
+# where the line through five rungs (208 games each) crosses 0.65, not a rung that was played; aoba: 0.659 on its rung.
+ANCHORS = {"nagisa": 46_000, "aoba": 160_000}
+ANCHORS_TASK318 = {"coco": 112_000, "aoba": 80_000}   # 2026-12-08 .. 12-30 (Task 318; task313_fin_dk15b-full-sfnn1536-e8 0.683 / 0.724, ladder)
+# The finished scripts that read the Task 318 values (Tasks 318-347) read the *_TASK318 names instead (a mechanical rename).
+# Task 318 (its report §7): tanuki- is replaced by COCO v1.10.2 (the author's decision of 11/29);
+# the finished scripts that read the Task 302 values (Tasks 302-316) read the *_TASK302 names below instead (a
+# mechanical rename: same names and behaviour); a new task passes ANCHORS / CONFIRM_ANCHORS / NEXT_REF explicitly.
+ANCHORS_TASK302 = {"tanuki": 160_000, "aoba": 56_000}   # 2026-11-27 .. 12-08 (Task 302; task299_fin_dl15b-k175-x8-e8-fx 0.618 / 0.663)
+# Task 302: every default inside this file, t219_wide, xeon_frame and the scripts of Tasks <= 299 reads the Task 203b
+# yardstick below, so a finished task's names and selftests stay as they were; a new task passes ANCHORS explicitly.
+ANCHORS_TASK203 = {"tanuki": 56_000, "aoba": 20_000}   # 2026-10-27 .. 11-27 (Task 203b; task202_D16_new 0.632 / 0.666)
 ANCHORS_TASK186 = {"tanuki": 40_000, "aoba": 14_000}   # 2026-10-24 .. 10-27; games stay under their own names
 ANCHORS_TASK127 = {"tanuki": 20_000, "aoba": 10_000}   # 2026-10-10 .. 10-24; games stay under their own names
 OLD_ANCHORS = {"tanuki": 10_000, "aoba": 5_000}   # Task 108 yardstick (Tasks 108-126)
@@ -49,7 +61,58 @@ SEED_SETS = {f"s{b // 1000 % 1000}": tuple(b + 100 * i for i in range(8)) for b 
 # Task 151 (2026-10-21, author's decision): つようら王11micro (MIT, SFNN ka2 + progress8, another lineage than
 # tanuki-) is used ONLY for adoption confirmation, not in the routine 3-set frame (it would add ~50% game time).
 # Calibrated: the adopted task142 @100k scores 0.673 against micro @11,000 nodes (reports/task151_tsuyou_ladder.md).
-CONFIRM_ANCHORS = {"micro": 22_000}   # Task 203b (2026-10-27, task202_D16_new 0.620); 15_500 (Task 186), 11_000 before
+CONFIRM_ANCHORS = {"micro": 104_000}   # 2026-12-30 (the adopted eval of 12/25 0.618, ladder)
+CONFIRM_ANCHORS_TASK318 = {"micro": 62_000}   # 2026-12-08 .. 12-30 (Task 318, task313_fin_dk15b-full-sfnn1536-e8 0.736, ladder)
+CONFIRM_ANCHORS_TASK302 = {"micro": 44_000}   # 2026-11-27 .. 12-08 (Task 302, task299_fin_dl15b-k175-x8-e8-fx 0.649, ladder)
+CONFIRM_ANCHORS_TASK203 = {"micro": 22_000}   # 2026-10-27 .. 11-27 (Task 203b, task202_D16_new 0.620); 15_500 (Task 186), 11_000 before
+
+# No reference games at the present yardstick yet: every name is None, so a tool that reads NEXT_REF stops
+# (check_next_ref). The next verdict plays both sides itself; whoever plays reference games for reuse fills this in.
+NEXT_REF = dict(task=None, ref=None, prefix=None, engine=None, nodes=NODES, sets={}, confirm={},
+                anchors=dict(ANCHORS), confirm_anchors={**ANCHORS, **CONFIRM_ANCHORS})
+# NEXT_REF_TASK318 (NEXT_REF from 12-08 to 12-30). Task 318 (its report §1): the adopted eval's games at the new yardstick, played once on the
+# Xeon with the SFNN 1536 build (`engine`, 820940e unmodified, the frame of Task 313's verdict) at 100k nodes. Only the
+# first verdict against this adopted eval pre-registered after the switch commit uses `sets` (it names them as its own
+# and does not play the adopted side again), and only the first pre-adoption confirmation against it uses `confirm`;
+# "first" is by pre-registration commit order. Not using them is allowed only for the report's machine reasons (the
+# adopted eval changed first; the frame's pins, the yardsticks' budgets or the sha256 of the records in
+# work/task318/done_sha/ differ). Until that first verdict the frame's engines and target/release/binbo-shogi stay.
+# `frame_pins` (under DATA_ROOT) is the frame's sha256 record of Task 318; while the key is here, the pre-push
+# yardstick check warns when a pinned engine, net or binbo-shogi differs from it. The commit that
+# pre-registers the first verdict removes the key (from then on the verdict's own checks hold the frame). Removed
+# 2026-12-10 after Task 322's verdict (NOT_SHOWN, no confirmation games; that experiment's pre-registration §10, §11).
+NEXT_REF_TASK318 = dict(task="task318", ref="task313_fin_dk15b-full-sfnn1536-e8", prefix="t318_",
+                        engine="engines/net_shape/SFNN_halfkahm2_1536_15_32_k3k3-linux-avx2", nodes=NODES,
+                        sets={f"cf{k}": tuple(20_000_000 + 1000 * k + 100 * i for i in range(8)) for k in range(872, 884)},
+                        confirm={"cf884": tuple(20_884_000 + 100 * i for i in range(8))},
+                        anchors={"coco": 112_000, "aoba": 80_000}, confirm_anchors={"coco": 112_000, "aoba": 80_000,
+                                                                                   "micro": 62_000})
+# Task 302 (reports/task302_recalibrate.md §1; NEXT_REF from 11-27 to 12-08): the adopted eval's games at the
+# yardstick of that time, played once. Only the first verdict against that adopted eval pre-registered after Task 302
+# used `sets`, and only the first pre-adoption confirmation against it used `confirm` (Task 313's verdict and
+# confirmation); "first" is by pre-registration commit order.
+NEXT_REF_TASK302 = dict(task="task302", ref="task299_fin_dl15b-k175-x8-e8-fx", prefix="t302_",
+                        sets={f"cf{k}": tuple(20_000_000 + 1000 * k + 100 * i for i in range(8)) for k in range(846, 858)},
+                        confirm={"cf858": tuple(20_858_000 + 100 * i for i in range(8))},
+                        anchors={"tanuki": 160_000, "aoba": 56_000}, confirm_anchors={"tanuki": 160_000, "aoba": 56_000,
+                                                                                     "micro": 44_000})
+
+
+def check_next_ref(adopted_eval, ref_sets, ref, prefix, current=None):
+    """Task 318 (stats review of the switch commit, mid 2): a verdict or confirmation against the adopted eval reads
+    NEXT_REF. A tool copied from an older one may still read NEXT_REF_TASK302 (the previous adopted eval's sets,
+    already used) and pass its own selftest. Such a tool calls this at its start with the adopted eval named in the
+    project map's §1 (the pre-push yardstick check's `adopted`), the reference dict it actually reads, and the
+    reference eval name and TSV prefix it actually builds names from; every one of the four is required, and a mismatch
+    stops. `current`: only for the finished tools of an earlier yardstick, the *_TASKnnn dict that was NEXT_REF in their
+    time (the adopted eval still has to be that dict's, so a copy made for a later adopted eval stops)."""
+    now = NEXT_REF if current is None else current
+    if now["ref"] is None:
+        raise SystemExit("STD_FRAME_NO_NEXT_REF no reference games exist at the present yardstick (NEXT_REF is empty)")
+    if ref_sets is not now or now["ref"] != adopted_eval or ref != now["ref"] or prefix != now["prefix"]:
+        raise SystemExit(f"STD_FRAME_NEXT_REF_STALE the tool reads {ref_sets.get('task')} ({ref}, {prefix}), "
+                         f"NEXT_REF is {now['task']} ({now['ref']}, {now['prefix']}), "
+                         f"the adopted eval is {adopted_eval}")
 
 
 def spaced_set(base):
@@ -64,6 +127,12 @@ def paths():
     yane = data / "engines/yaneuraou/source/YaneuraOu-by-gcc"
     aoba = data / "engines/aobannue/AobaNNUE"
     anchors = {"tanuki": (yane, data / "engines/yaneuraou/eval"),
+               # Task 306 / 318: COCO v1.10.2 (MIT) on tanuki-'s 256 build; its eval dir holds nn.bin and eval_options.txt
+               "coco": (yane, data / "engines/coco_v1.10.2/eval"),
+               # NAGISA_V4 (keinoda's YaneuraOu release nagisa-v4) on an unmodified upstream 6a8dc2bd build; its eval dir holds
+               # the net without its unused 9th stack, progress.bin and the distributed eval_options.txt (FV_SCALE 28)
+               "nagisa": (data / "engines/nagisa_v4/YaneuraOu-SFNN_halfkahm2_2304_15_64_progress8-6a8dc2bd-linux-avx2",
+                          data / "engines/nagisa_v4/eval"),
                "aoba": (aoba / "source/YaneuraOu-by-gcc", aoba / "eval"),
                # Task 151: built from YaneuraOu GitHub 32165a8 (progress buckets), confirmation only
                "micro": (data / "engines/yaneuraou980/source/YaneuraOu-SFNN_ka2_2048_8_64_progress8",
@@ -71,9 +140,19 @@ def paths():
     return repo, data, logs, repo / "target/release/binbo-shogi", yane, anchors
 
 
-def tsv_names(logs, eval_name, anchor, fv=FV_DEFAULT, seeds=SEEDS, prefix="std", nodes=None):
+def hash_mark(prefix):
+    """The hash size (MB) a set prefix declares: its first "_"-separated part ends in h<digits> (t288h128_cf820 -> 128);
+    None for the default hash. 11/21: records of another hash size are other games and are read only through
+    xeon_frame.measure_sets_hash (reports/judge_speed_hash128.md)."""
+    m = re.search(r"h(\d+)$", str(prefix).split("_")[0])
+    return int(m.group(1)) if m else None
+
+
+def tsv_names(logs, eval_name, anchor, fv=FV_DEFAULT, seeds=SEEDS, prefix="std", nodes=None, hash_mb=None):
+    if hash_mark(prefix) != hash_mb:   # the default path never builds (plays, reuses, reads) an h<N> name
+        raise ValueError(f"set prefix {prefix!r} declares hash {hash_mark(prefix)}, the caller asked for {hash_mb}")
     # Task 186: the file name must carry the budget actually played (a recalibration plays other budgets)
-    nodes = nodes or {**ANCHORS, **CONFIRM_ANCHORS}[anchor]
+    nodes = nodes or {**ANCHORS_TASK203, **CONFIRM_ANCHORS_TASK203}[anchor]
     if prefix == "std" and fv == FV_DEFAULT and tuple(seeds) == SEEDS and nodes == OLD_ANCHORS.get(anchor):
         stem = LEGACY.get(eval_name, f"std_{eval_name}")
     else:
@@ -88,7 +167,7 @@ def measure(eval_name, env=None, fv=FV_DEFAULT, seeds=SEEDS, prefix="std"):
     eval_dir = data / "eval_dirs" / eval_name
     env = env or dict(os.environ)
     out, failures = {}, []
-    for anchor, nodes in ANCHORS.items():
+    for anchor, nodes in ANCHORS_TASK203.items():
         bin_b, eval_b = anchors[anchor]
         tsvs = tsv_names(logs, eval_name, anchor, fv, seeds, prefix, nodes)
         fv_opt = [] if fv == FV_DEFAULT else ["--a-opt", f"FV_SCALE={fv}"]
@@ -108,7 +187,7 @@ def measure_sets(eval_name, env=None, fv=FV_DEFAULT, sets=None, which=None):
     `FRAME_PARALLEL` games run at once; returns {set: {anchor: rows}}, failures."""
     repo, data, logs, binbo, yane, anchors = paths()
     sets = sets or SEED_SETS
-    use = which or ANCHORS  # {anchor: nodes}; CONFIRM_ANCHORS for the micro confirmation (Task 151)
+    use = which or ANCHORS_TASK203  # {anchor: nodes}; CONFIRM_ANCHORS for the micro confirmation (Task 151)
     eval_dir = data / "eval_dirs" / eval_name
     env = env or dict(os.environ)
     fv_opt = [] if fv == FV_DEFAULT else ["--a-opt", f"FV_SCALE={fv}"]

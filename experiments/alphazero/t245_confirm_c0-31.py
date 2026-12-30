@@ -32,8 +32,8 @@ import t234_new_vs_f512 as t234  # noqa: E402
 NEW = "task242_fin_c0-31"
 OLD = "task219_F512"
 SETS = {"conf245fresh": std_frame.spaced_set(20345000)}
-ANCHORS = {**std_frame.ANCHORS, **std_frame.CONFIRM_ANCHORS}   # tanuki 56k, aoba 20k, micro 22k
-ROUTINE = tuple(std_frame.ANCHORS)
+ANCHORS = {**std_frame.ANCHORS_TASK203, **std_frame.CONFIRM_ANCHORS_TASK203}   # tanuki 56k, aoba 20k, micro 22k
+ROUTINE = tuple(std_frame.ANCHORS_TASK203)
 GAMES = std_frame.CHUNK * sum(len(s) for s in SETS.values()) * len(ANCHORS)   # 2,400 per arm
 TAG = "task245_confirm_c0-31"
 
@@ -138,8 +138,8 @@ def decide(logs):
 
 def selftest(logs):
     """The same arithmetic on Task 242's routine frames must give its recorded +26.8 [+11.0, +42.4]."""
-    c = t234.checked_frames(logs, NEW, std_frame.SEED_SETS, std_frame.ANCHORS)
-    b = t234.checked_frames(logs, OLD, std_frame.SEED_SETS, std_frame.ANCHORS)
+    c = t234.checked_frames(logs, NEW, std_frame.SEED_SETS, std_frame.ANCHORS_TASK203)
+    b = t234.checked_frames(logs, OLD, std_frame.SEED_SETS, std_frame.ANCHORS_TASK203)
     total, _per, _ps = t234.compare(c, b, "selftest s280-s282")
     got = (round(total["delta_elo"], 1), round(total["ci95"][0], 1), round(total["ci95"][1], 1))
     if got != (26.8, 11.0, 42.4):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Task 237 (measurement): where each pruning / reduction rule fires, by remaining depth, at five node budgets
 (reports/task237_rule_profiles.md). Reads work/task237/stats/n<nodes>_s<start>.jsonl (one JSON line per worker, from
-the instrumented build of tools/tune/make_instrument_source.py) and prints, per rule:
+the instrumented build of make_instrument_source.py, not in the public repository) and prints, per rule:
   - fires per non-check node (NODE) at each budget;
   - overlap O = sum_d min(p_shallow(d), p_deep(d)) of the rule's firing distribution over remaining depth, against the
     deepest budget (6.4M);

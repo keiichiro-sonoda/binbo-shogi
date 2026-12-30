@@ -49,6 +49,8 @@ def load_model(model_dir: str, weights: str, fake_quant: bool = False) -> tuple[
         config = json.load(f)
     if not config.get("qat", False):
         raise SystemExit(f"{model_dir} is not a QAT model (config.qat is false)")
+    if config.get("halfka_hm"):   # Task 305
+        raise SystemExit(f"{model_dir} is a HalfKA_hm2 model (experiments/net_shape/export_shapes.py)")
     tie_map = build_collapse_map(vm=bool(config.get("vm", False))) if config.get("qat_tie", False) else None
     state = torch.load(os.path.join(model_dir, weights), map_location="cpu")
     stacks = int(config.get("stacks", 1))
