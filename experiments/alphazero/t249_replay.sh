@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Task 249: 512x2-8-96 の土台の学習の初めを CPU でなぞり, 最初の隠れ層のユニットがいつ動かなくなるかを見る
-# (事前の書き付けは reports/night_2026-11-04.md)。D16w512 の最初のチャンクで, --max-steps で止めて重みを測る。
+# (事前の書き付けは夜の日誌 (公開していない), 結果は reports/task249_internals.md)。D16w512 の最初のチャンクで, --max-steps で止めて重みを測る。
 # 起動: scripts/detached.sh t249_replay bash experiments/alphazero/t249_replay.sh
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"

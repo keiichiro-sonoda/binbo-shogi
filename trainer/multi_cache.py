@@ -17,10 +17,10 @@ import torch
 
 try:
     from . import kp
-    from .compact_cache import CompactCache, FORMAT, source_stamp
+    from .compact_cache import CompactCache, FORMAT, same_stamp, source_stamp
 except ImportError:  # train_nnue.py invoked directly (trainer/ on sys.path)
     import kp
-    from compact_cache import CompactCache, FORMAT, source_stamp
+    from compact_cache import CompactCache, FORMAT, same_stamp, source_stamp
 
 FORMAT_MULTI = 'shared-halfkp-parts-v1'
 
@@ -57,7 +57,7 @@ def checked_part(part, split):
     if (cm['format'] != FORMAT or Path(cm['source']).resolve() != cache.resolve() or
             info['rows'] != rows or info['escapes'] != 0 or info['mismatches'] != 0 or
             info['source_sha256'] != info['decoded_sha256'] or
-            info['source_stamp'] != source_stamp(cache, split)):
+            not same_stamp(info['source_stamp'], source_stamp(cache, split))):
         raise ValueError(f'{compact}: unverified, stale, escaped or incompatible compact')
     for key, dtype, shape in [('kings', np.uint8, (rows, 2)), ('codes', np.uint16, (rows, 77))]:
         arr = np.load(compact / f'{split}_{key}.npy', mmap_mode='r')
@@ -69,16 +69,16 @@ def checked_part(part, split):
         arr = np.load(part[key], mmap_mode='r')
         if arr.shape != (rows,) or arr.dtype != (np.int16 if key == 'labels' else np.bool_):
             raise ValueError(f'{cache}: bad {key} shape/dtype')
-        if file_stamp(part[key]) != part[f'{key}_stamp']:
+        if not same_stamp(part[f'{key}_stamp'], file_stamp(part[key])):
             raise ValueError(f'{cache}: changed {key}')
-    if file_stamp(compact / 'compact.json') != part['compact_stamp']:
+    if not same_stamp(part['compact_stamp'], file_stamp(compact / 'compact.json')):
         raise ValueError(f'{cache}: changed compact manifest')
-    if source_stamp(cache, split) != part['source_stamp']:
+    if not same_stamp(part['source_stamp'], source_stamp(cache, split)):
         raise ValueError(f'{cache}: changed source')
     wdl = np.load(cache / f'{split}_wdl.npy', mmap_mode='r')
     if wdl.shape != (rows,) or wdl.dtype != np.int8 or not np.isin(wdl, [-1, 0, 1]).all():
         raise ValueError(f'{cache}: bad WDL')
-    if file_stamp(cache / f'{split}_wdl.npy') != part['wdl_stamp']:
+    if not same_stamp(part['wdl_stamp'], file_stamp(cache / f'{split}_wdl.npy')):
         raise ValueError(f'{cache}: changed WDL')
     return meta
 

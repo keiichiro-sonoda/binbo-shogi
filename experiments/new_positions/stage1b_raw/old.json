@@ -1,0 +1,10 @@
+{
+ "file": "full_thin.bin",
+ "rows": 3197210834,
+ "old_rows_hit": 6993829,
+ "new_positions_in_old": 6993829,
+ "new_positions": 453657617,
+ "sample_leaves": 9583112,
+ "sample_leaves_in_old": 455686,
+ "seconds": 670.2
+}

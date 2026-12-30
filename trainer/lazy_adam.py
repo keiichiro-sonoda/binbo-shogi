@@ -76,10 +76,22 @@ class LazyFTAdam(torch.optim.Adam):
     Gradient accumulation across forwards is not supported.
     """
 
-    def __init__(self, model, *, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, fused=True, row_kernel=False):
+    def __init__(self, model, *, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, fused=True, row_kernel=False, fused_ft=False,
+                 half_state=False):
         self.ft = model.feature_transform.weight
         self.row_kernel = row_kernel  # Task 271: same result bit for bit, one GPU kernel (CUDA float32 only)
-        super().__init__([p for p in model.parameters() if p is not self.ft],
+        # Task 276 (model.fused_ft): the FT backward pass, its update and the factorizer's dense Adam update are one
+        # kernel (trainer/ft_fused.py), so the factorizer leaves the parent's list too. Its moments live in
+        # lazy_state (factor_exp_avg, factor_exp_avg_sq) and it shares the lazy step count: a fused run starts
+        # fused (a checkpoint of the other paths cannot be resumed, and the reverse).
+        self.fused_model = model if fused_ft else None
+        # Task 276 (--ft-state-half, with fused_ft): the FT rows' m and v as scaled float16 (trainer/ft_fused.py).
+        # Half the bytes of the update's memory traffic; it CHANGES the training (rounded moments).
+        if half_state and not fused_ft:
+            raise ValueError("half_state needs fused_ft")
+        self.half_state = half_state
+        own = [self.ft] + ([model.ft_factor] if fused_ft else [])
+        super().__init__([p for p in model.parameters() if all(p is not q for q in own)],
                          lr=lr, betas=betas, eps=eps, weight_decay=0, fused=fused)
         self.lazy_state = {"step": 0}
 
@@ -100,9 +112,31 @@ class LazyFTAdam(torch.optim.Adam):
         grad = self.ft.grad
         if grad is not None and not grad.is_sparse:
             raise RuntimeError("lazy FT Adam requires a unique-row sparse gradient")
+        state = self.lazy_state
+        fused = self.fused_model is not None and self.fused_model.training and \
+            getattr(self.fused_model, "_ft_stash", {}).get("d") is not None
+        if fused:
+            # Task 276: the FT backward pass, its update and the factorizer's update in one kernel.
+            if grad is not None:
+                raise RuntimeError("the fused FT path leaves no FT gradient; got one")
+            try:
+                from .ft_fused import adam_step
+            except ImportError:
+                from ft_fused import adam_step
+            if "exp_avg" not in state:
+                dtype = torch.float16 if self.half_state else self.ft.dtype
+                state["exp_avg"] = torch.zeros_like(self.ft, dtype=dtype)
+                state["exp_avg_sq"] = torch.zeros_like(self.ft, dtype=dtype)
+            if "factor_exp_avg" not in state:
+                state["factor_exp_avg"] = torch.zeros_like(self.fused_model.ft_factor)
+                state["factor_exp_avg_sq"] = torch.zeros_like(self.fused_model.ft_factor)
+            state["step"] += 1
+            adam_step(self.fused_model._ft_stash, self.ft, self.fused_model.ft_factor, state, self.param_groups[0],
+                      self.fused_model.pad_idx)
+            super().step()
+            return loss
         # All non-FT parameters, including ft_factor, retain PyTorch fused Adam.
         super().step()
-        state = self.lazy_state
         state["step"] += 1
         if grad is None:
             return loss
@@ -150,11 +184,18 @@ class LazyFTAdam(torch.optim.Adam):
         if "lazy_ft" not in state_dict:
             raise ValueError("cannot resume lazy FT Adam from a dense Adam checkpoint")
         lazy = state_dict["lazy_ft"]
+        fused = self.fused_model is not None
+        if fused != ("factor_exp_avg" in lazy) and int(lazy["step"]) > 0:
+            raise ValueError("a fused-FT run and the other lazy FT paths cannot resume each other's checkpoints")
         restored = {"step": int(lazy["step"])}
-        for key in ("exp_avg", "exp_avg_sq"):
+        shapes = {"exp_avg": self.ft, "exp_avg_sq": self.ft}
+        if fused:
+            shapes.update(factor_exp_avg=self.fused_model.ft_factor, factor_exp_avg_sq=self.fused_model.ft_factor)
+        for key, like in shapes.items():
             if key in lazy:
-                if lazy[key].shape != self.ft.shape:
-                    raise ValueError("lazy FT moment shape changed")
-                restored[key] = lazy[key].to(device=self.ft.device, dtype=self.ft.dtype).clone()
+                half = self.half_state and not key.startswith("factor_")
+                if lazy[key].shape != like.shape or (lazy[key].dtype == torch.float16) != half:
+                    raise ValueError("lazy FT moment shape or precision changed")
+                restored[key] = lazy[key].to(device=like.device, dtype=torch.float16 if half else like.dtype).clone()
         super().load_state_dict(state_dict)
         self.lazy_state = restored

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference point for docs/strength_map.html: the adopted eval F204 at the zero run's own budget (10k nodes) against
+"""Reference point for the strength map (a chart not in the public repository): the adopted eval F204 at the zero run's own budget (10k nodes) against
 tanuki- on the day final's openings (the seed bases of the Task 228 day final). -> logs/task228_ref_f204.jsonl
 
     python t228_ref_f204.py 10000:22990000      tanuki- nodes : first seed (24 chunks x 50 games = 1,200 games)

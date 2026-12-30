@@ -174,7 +174,7 @@ def check_finite(data, name):
     bad = [v for v in vals if not isinstance(v, (int, float)) or not math.isfinite(v)]
     if bad or len(h["history"]) != h["epochs"]:
         raise RuntimeError(f"T272: {name} has a non-finite or missing loss (report section 4): {bad[:3]}; "
-                           f"stop and report to the author")
+                           f"stop and look into it")
     print(f"T272_FINITE {name} losses={len(vals)} best_val={h['best_val_loss']:.6f}", flush=True)
 
 
@@ -187,7 +187,7 @@ def check_not_diverged(logs, s):
     print(f"T272_DIVERGENCE_CHECK {s} h1_first={h1:.6f} ref_first={ref:.6f} -> {'ok' if ok else 'STOP'}", flush=True)
     if not ok:
         raise RuntimeError(f"T272: H1 {s} looks diverged (report section 4: HALF_TIME_FAILS, unstable); "
-                           f"stop and report to the author")
+                           f"stop and look into it")
 
 
 def train(repo, data, logs, py):
@@ -316,7 +316,7 @@ def xeon(fin):
     g = t257.g
     g.t250.PREFIX = PREFIX
     rc = xeon_frame.ssh(f"for d in {R}/jobs/*/; do case $d in */task250_*|*/task256_*|*/task257_*|*/task258_*|*/task260_*|"
-                        f"*/task262_*|*/task265_*|*/task266_*|*/task269_*|*/task272_*) "
+                        f"*/task262_*|*/task265_*|*/task266_*|*/task269_*|*/task272_*|*/task275_*) "
                         f"{g.t250.RUNNING_SH.format(job='$d')} | grep -q RUNNING "
                         f"&& echo $d;; *) test -f $d/chunks.sh && ! test -f $d/DONE && echo $d;; esac; done; true",
                         check=False, capture=True)

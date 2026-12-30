@@ -2,6 +2,8 @@
 
 **推奨は `B2-avxvnni-pgo`。28スレッドで現行比 +8.10%、95%区間 [+6.03, +10.17]%。** 検索・評価・USIの一致確認を通過した。元の大会用バイナリは置き換えていない。コミットなし。
 
+**使ったデータとライセンス**: 新しい学習はしていない。評価ファイル `task154_R_result30` は, binbo の自作の系譜 (技巧2 (GPL) で自己生成した局面と自作の教師の値) の網に, 公開の教師データ `nodchip/shogi_suisho5_depth9` (Hugging Face, MIT, 確かめた) の検証用と binbo の自己対局で仕上げをかけたもの。エンジンはやねうら王 (GPL-3.0)。対局の確かめ (下の指し直し) の相手は tanuki- Háo (GPL-3.0)。出どころの正本は `docs/USED_COMPONENTS.md`。
+
 ## 条件
 
 Intel Core i7-14700KF、20コア/28論理スレッド。`/proc/cpuinfo` の `avx_vnni` を確認した。現行の `.comment` と今回のコンパイラは、ともに GCC 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1)。現行の表示は `YaneuraOu NNUE 9.41git 64AVX2`。ソースは `820940ee31762ad598a9156a615b4b896ab8b321`。Makefileと設定は現行と同じ `YANEURAOU_ENGINE_NNUE`、halfkp_256x2-32-32、normal。normalは元から `-O3 -ffast-math -flto` を使う。
@@ -150,8 +152,3 @@ python3 finalize_report.py
 違いは 3 局の「平均の深さ」の表示だけ (候補側 14.16 / 14.19, 14.27 / 14.30, **替えていない tanuki- 側** 10.78 / 10.79)。
 替えていない側でも出るので, 探索の違いではなく, 対局の道具が深さを読む時機の差と読む (Xeon の確認でも同じ形の差が 1 局あった)。
 比べた道具 `experiments/alphazero/xeon_cmp_tsv.py`, 結果 `~/binbo-shogi-data/work/task178_fast_build/e2e/`。
-
-## 本番に入れるとき (作者の承認後に行う, まだ変えていない)
-- 候補は永続の置き場にコピーした: `~/binbo-shogi-data/engines/yaneuraou_fast/YaneuraOu-avxvnni-pgo` (sha256 `38f89c23…`, `BUILD_INFO.txt` つき)。AVX-VNNI が要るので Xeon (待機機) では動かない。待機機は今の AVX2 版を使う。
-- 変える所は `tools/denryusen/prod_start.sh` の `engine=` の 1 行 (上の置き場へ)。あわせてエンジンの sha256 の点検を 1 行足すとよい (eval と同じ形)。手順書 `docs/denryusen7_runbook.md` の冒頭の「やねうら王 (g++ ビルド)」の記述も直す。
-- 入れたら, 本番の設定でローカルの試験用サーバのブイ対局と floodgate を少し指して, 時間切れ・異常がないことを確かめる (手順書 §6)。

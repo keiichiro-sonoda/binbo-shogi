@@ -25,7 +25,7 @@ def main():
     repo, data, logs, *_ = std_frame.paths()
     env = dict(os.environ, PYTHONPATH=str(repo))
     failures, conf = [], {}
-    for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+    for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
         cb, b1 = std_frame.measure_sets(ADOPTED, env, sets=CONF, which=which)
         cc, b2 = std_frame.measure_sets(NAME, env, sets=CONF, which=which)
         ct, cper, _ps, b3 = std_frame.delta_sets(cc, cb, f"confirm {label} ({NAME} - {ADOPTED})")

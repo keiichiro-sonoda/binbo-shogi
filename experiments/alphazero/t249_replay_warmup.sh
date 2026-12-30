@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Task 249: 学習率の立ち上がり (warmup) で, 512x2-8-96 の土台の最初の隠れ層のユニットが落ちるのを防げるか
-# (事前の書き付けは reports/night_2026-11-04.md)。t249_replay.sh と同じ CPU のなぞりで 3,000 更新。
+# (事前の書き付けは夜の日誌 (公開していない), 結果は reports/task249_internals.md)。t249_replay.sh と同じ CPU のなぞりで 3,000 更新。
 # 起動: scripts/detached.sh t249_replay_warmup bash experiments/alphazero/t249_replay_warmup.sh
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"

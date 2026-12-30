@@ -37,7 +37,7 @@
   "stopping": "fixed 10000 pairs; no significance peeking; missing/INVALID invalidates analysis",
   "followup": "fresh openings, event clock and options including ponder; separate authorization/run",
   "amendment_2026-10-24T02:35": {
-    "by": "Claude (coordinator), before any experiment game was played",
+    "by": "Claude, before any experiment game was played",
     "pairs_per_arm": 4000,
     "games_total": 12000,
     "reason": "fit the Xeon time budget of the night (judging occupies it until ~03:40); arms, seed, controls, metric, inference unchanged",

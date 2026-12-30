@@ -259,7 +259,7 @@ def main():
         verdict = "SHARP32_NEUTRAL"
 
     out = logs / f"{TAG}_results.json"
-    out.write_text(json.dumps({"task": 134, "git": {"head": head}, "build": stats, "anchors": std_frame.ANCHORS,
+    out.write_text(json.dumps({"task": 134, "git": {"head": head}, "build": stats, "anchors": std_frame.ANCHORS_TASK203,
                                "training": {k: hist.get(k) for k in ("best_epoch", "best_val_loss", "epochs")},
                                "adopted_best_val_loss": ad_hist.get("best_val_loss"),
                                "primary": primary, "confirm": confirm, "failures": failures, "verdict": verdict},

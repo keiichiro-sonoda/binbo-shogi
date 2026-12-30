@@ -58,7 +58,7 @@ FAR = ["task231_base_drop2000cp", "task231_base_drop2000cp_s2"]
 def answer_chunks(name):
     import xeon_frame
     return [([*c, "--isready-each-game", "1"], t.with_name(PREFIX + t.name))
-            for c, t in xeon_frame.chunk_list(name, SETS, std_frame.ANCHORS, std_frame.FV_DEFAULT)]
+            for c, t in xeon_frame.chunk_list(name, SETS, std_frame.ANCHORS_TASK203, std_frame.FV_DEFAULT)]
 
 
 def cheap_chunks(name):

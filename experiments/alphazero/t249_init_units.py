@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task 249: 最初の隠れ層のユニットは, 学習の初期値のときにもう動かないか (事前の書き付けは reports/night_2026-11-04.md)。
+"""Task 249: 最初の隠れ層のユニットは, 学習の初期値のときにもう動かないか (事前の書き付けは夜の日誌 (公開していない), 結果は reports/task249_internals.md)。
 
 学習器と同じ順で torch.manual_seed(seed) のあとに QATSharedNNUE を作り (train_nnue.py の 567 行と 909 行の間に
 torch の乱数を使う処理はない), 初期値の重みを書き出して, 1 万の元の局面で最初の隠れ層の各ユニットが 0 の割合を測る。

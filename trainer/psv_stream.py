@@ -19,9 +19,11 @@ import torch
 try:
     from .compact_cache import CompactCache, _resident
     from .multi_cache import file_stamp
+    from . import psv_block_stamp
 except ImportError:
     from compact_cache import CompactCache, _resident
     from multi_cache import file_stamp
+    import psv_block_stamp
 
 
 def parse_range(spec):
@@ -75,7 +77,7 @@ class Chunk:
 
 
 class Stream:
-    def __init__(self, spec, threads=8, max_abs_cp=None):
+    def __init__(self, spec, threads=8, max_abs_cp=None, block_stamps=None):
         if not 1 <= threads <= 256:
             raise ValueError('PSV threads must be in 1..256')
         if max_abs_cp is not None and max_abs_cp < 0:
@@ -95,7 +97,10 @@ class Stream:
         self.process = None
         self.lock = threading.Lock()
         self.closed = False
+        self.blocks = {}   # 12/14: resolved data path -> BlockStamp (--psv-block-stamps); others are hashed whole
         try:
+            if block_stamps is not None:
+                self.blocks = psv_block_stamp.load_all(block_stamps)
             if spec is not None:
                 specs = [s.strip() for s in spec.split(',')]
                 if not all(specs):
@@ -111,33 +116,78 @@ class Stream:
     def __getitem__(self, index):
         return self.chunks[index]
 
+    def source_stamp(self, path):
+        """file_stamp's fields; with a block list for the file, its recorded sha256 instead of a full read now
+        (each range is then checked against the blocks when it is decoded)."""
+        path = Path(path).expanduser().resolve()
+        b = self.blocks.get(path)
+        return b.source_stamp() if b is not None else file_stamp(path)
+
     def identities(self):
         stamps = {}
         result = []
         for c in self.chunks:
             if c.path not in stamps:
-                stamps[c.path] = file_stamp(c.path)
+                stamps[c.path] = self.source_stamp(c.path)
             result.append(dict(source=stamps[c.path], lo=c.lo, hi=c.hi))
         return result
 
+    def check_blocks_used(self, val_range=None):
+        """Every given block list names a file that is trained or validated on (a list for another path, e.g. after
+        the data moved, would otherwise leave that file hashed whole without notice)."""
+        used = {c.path for c in self.chunks} | ({val_range[0]} if val_range else set())
+        unused = sorted(str(p) for p in self.blocks if p not in used)
+        if unused:
+            raise ValueError(f'--psv-block-stamps for files not in --psv-chunks/--val-psv: {unused}')
+        for p in sorted(used):   # at every start and resume: which list this launch checks against
+            b = self.blocks.get(p)
+            print(f"psv_source {p} check=" + (f'per-range blocks list={b.stamps} list_sha256={b.stamps_sha256}'
+                                              if b is not None else 'whole file at start'), flush=True)
+
+    def block_summary(self):
+        return [b.summary() for b in self.blocks.values()]
+
     def decode(self, chunk, name):
         directory = self.root / name
+        blocks = self.blocks.get(chunk.path)
+        if blocks is None:
+            return self._decode(chunk, directory, str(chunk.path))[0]
+        # 12/14 (--psv-block-stamps): one open file is checked block by block (stops here, before decoding, on any
+        # changed byte) and handed to the decoder as /proc/self/fd/N, so it reads the very file that was checked;
+        # after the decoder, a rewrite or replacement in between stops training too.
+        fd = os.open(chunk.path, os.O_RDONLY)
+        try:
+            token = blocks.token(fd)
+            n, length, sec = blocks.verify(chunk.lo, chunk.hi, fd)
+            directory, log = self._decode(chunk, directory, f'/proc/self/fd/{fd}', quiet=True, pass_fds=(fd,))
+            blocks.same_file(token, fd)
+        finally:
+            os.close(fd)
+        blocks.drop(chunk.lo, chunk.hi)
+        # the decoder's line and the check's in one line (pre-run review: no other line can come between them; an unused
+        # prefetch at a stop has the whole line or none of it)
+        print(f'{log.strip()} psv_blocks_ok {name} rows=[{chunk.lo},{chunk.hi}) blocks={n} bytes={length} '
+              f'check_seconds={sec:.1f}', flush=True)
+        return directory
+
+    def _decode(self, chunk, directory, source, quiet=False, **popen):
         with self.lock:
             if self.closed:
                 raise RuntimeError('PSV stream closed')
-            proc = subprocess.Popen([str(self.binary), 'psv-compact', str(chunk.path), str(directory),
+            proc = subprocess.Popen([str(self.binary), 'psv-compact', source, str(directory),
                                      '--lo', str(chunk.lo), '--hi', str(chunk.hi), '--threads', str(self.threads)],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **popen)
             self.process = proc
         _, log = proc.communicate()
         with self.lock:
             self.process = None
         if proc.returncode:
             raise RuntimeError(f'PSV decoder failed ({proc.returncode}): {log}')
-        print(log.strip(), flush=True)
+        if not quiet:
+            print(log.strip(), flush=True)
         if json.loads((directory / 'decoded.json').read_text()) != dict(rows=chunk.rows, escapes=0):
             raise ValueError('invalid decoded PSV marker')
-        return directory
+        return directory, log
 
     def prepare(self, index):
         chunk = self.chunks[index]
@@ -174,4 +224,8 @@ class Stream:
             if self.process is not None and self.process.poll() is None:
                 self.process.terminate()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        pool = getattr(self, 'stage_pool', None)       # Task 276 (--chunk-ahead): chunked_cache's helper thread
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+        self.staged = None
         shutil.rmtree(self.root)

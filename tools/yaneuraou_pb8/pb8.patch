@@ -1,0 +1,559 @@
+やねうら王 (YaneuraOu, https://github.com/yaneurao/YaneuraOu, GPL-3.0) の commit
+820940ee31762ad598a9156a615b4b896ab8b321 を, binbo-shogi が 2026-11-11 に改変した差分。
+後ろの層を進行度で 8 組に分ける (説明は同じフォルダの README.md)。やねうら王の公式の版ではない。
+
+元の部分の著作権はやねうら王のそれぞれの作者に, 足した部分の著作権は binbo-shogi の作者 (2026) にある。
+この差分は GNU General Public License version 3 (GPL-3.0) の条件で使える。無保証。
+ライセンスの全文: binbo-shogi の LICENSE, または https://www.gnu.org/licenses/gpl-3.0.html
+
+diff --git a/source/config.h b/source/config.h
+index cef5578..b9e4a80 100644
+--- a/source/config.h
++++ b/source/config.h
+@@ -339,6 +339,22 @@
+ // SFNNwoPSQT型の評価関数を使うときに定義するシンボル。(Makefileのなかで定義している)
+ // #define SFNNwoPSQT
+ 
++// [pb8] HalfKP系のNNUEで、後ろの層(Network)を進行度で N 組に分けるときに定義するシンボル。
++// makeするときに EXTRA_CPPFLAGS=-DNNUE_PROGRESS_STACKS=8 のように渡す(Makefileは変えていない)。
++// 定義しなければ、このシンボルに関するコードはすべて無効で、従来と同じ動作になる。
++// 定義すると、nn.bin は「従来のヘッダ + FeatureTransformer + Network × N」を読み、
++// EvalDirに nn.bin と並べて置いた progress.bin から局面ごとに使う組を決める。
++// (詳しくは eval/nnue/nnue_progress.h の説明。確認用に "pb8" コマンドがある。)
++// #define NNUE_PROGRESS_STACKS 8
++
++// [pb8] 上と一緒に定義すると、組を決める和 z を、評価のたびに全部の駒について数え直す (単純な版)。
++// 定義しなければ、FeatureTransformerの差分計算と一緒に差分更新する。
++// #define NNUE_PROGRESS_STACKS_SIMPLE
++
++// [pb8] 上と一緒に定義すると、差分更新した z を、評価のたびに単純な版と比べる (確認用。遅い)。
++// 食い違いは "info string Error! : pb8 verify mismatch" と "pb8" コマンドの verify_mismatches に出る。
++// #define NNUE_PROGRESS_STACKS_VERIFY
++
+ // ===============================================================
+ // ここ以降では、↑↑↑で設定した内容に基づき必要なdefineを行う。
+ // ===============================================================
+diff --git a/source/eval/nnue/evaluate_nnue.cpp b/source/eval/nnue/evaluate_nnue.cpp
+index ee97c94..7e6ceab 100644
+--- a/source/eval/nnue/evaluate_nnue.cpp
++++ b/source/eval/nnue/evaluate_nnue.cpp
+@@ -23,6 +23,15 @@
+ 
+ #include "evaluate_nnue.h"
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++// [pb8] 進行度の係数の表は HalfKP(Friend) の index を前提にしている。
++#include <atomic>
++#include <cstring>
++#include <type_traits>
++#include "features/half_kp.h"
++#include "features/index_list.h"
++#endif
++
+ namespace YaneuraOu::Eval::NNUE {
+ extern int FV_SCALE;
+ }
+@@ -276,6 +285,172 @@ namespace {
+         return !stream.fail();
+     }
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++    // ============================================================
++    //   [pb8] 進行度による組(LayerStack)の選択  (説明は nnue_progress.h)
++    // ============================================================
++    namespace Progress {
++
++    // 係数の表は HalfKP(Friend) の index (SQ_NB * fe_end 個) を前提にしている。
++    static_assert(std::is_same<RawFeatures,
++        Features::FeatureSet<Features::HalfKP<Features::Side::kFriend>>>::value,
++        "NNUE_PROGRESS_STACKS requires the HalfKP(Friend) feature set");
++
++    // progress.bin から読んだ表。(静的な領域にあり、読み込むまでは全部 0)
++    Table table;
++
++    namespace {
++
++        constexpr std::uint32_t kVersion    = 1;
++        constexpr std::size_t   kHeaderSize = 16;
++        constexpr std::size_t   kFileSize   =
++            kHeaderSize + 4 * std::size_t(kNumThresholds) + 4 * std::size_t(kNumCoef);
++
++        // 表を読み込み済みであるか
++        bool loaded = false;
++
++#if defined(NNUE_PROGRESS_STACKS_VERIFY)
++        // 確認用のビルド: 差分更新した z を単純な版と比べた回数と、食い違った回数。
++        std::atomic<std::uint64_t> verify_checks{0};
++        std::atomic<std::uint64_t> verify_mismatches{0};
++#endif
++
++    }  // namespace
++
++    // progress.bin を読み込んで検査する。
++    Tools::Result Load(const std::string& file_path) {
++        loaded = false;
++        std::int32_t* const thresholds = table.thresholds;
++        std::int32_t* const coef       = table.coef;
++
++        const auto fail = [](Tools::ResultCode code, const std::string& reason) {
++            sync_cout << "info string Error! : " << kFileName << " : " << reason << sync_endl;
++            return Tools::Result(code);
++        };
++
++        sync_cout << "info string loading progress file : " << file_path << sync_endl;
++
++        std::ifstream stream(file_path, std::ios::binary);
++        if (!stream.is_open())
++            return fail(Tools::ResultCode::FileNotFound, "file not found");
++
++        stream.seekg(0, std::ios::end);
++        const auto file_size = static_cast<long long>(stream.tellg());
++        stream.seekg(0, std::ios::beg);
++        if (!stream || file_size < 0)
++            return fail(Tools::ResultCode::FileReadError, "cannot get the file size");
++        if (static_cast<unsigned long long>(file_size) < kHeaderSize)
++            return fail(Tools::ResultCode::FileReadError,
++                "file too short (" + std::to_string(file_size) + " bytes)");
++
++        // little endianで読む。
++        std::vector<unsigned char> buf(kFileSize);
++        const auto u32_at = [&buf](std::size_t offset) {
++            return  std::uint32_t(buf[offset])
++                 | (std::uint32_t(buf[offset + 1]) << 8)
++                 | (std::uint32_t(buf[offset + 2]) << 16)
++                 | (std::uint32_t(buf[offset + 3]) << 24);
++        };
++        const auto i32_at = [&u32_at](std::size_t offset) {
++            return static_cast<std::int32_t>(u32_at(offset));
++        };
++
++        // ヘッダ
++        stream.read(reinterpret_cast<char*>(buf.data()), std::streamsize(kHeaderSize));
++        if (!stream)
++            return fail(Tools::ResultCode::FileReadError, "cannot read the header");
++        if (std::memcmp(buf.data(), "BPRG", 4) != 0)
++            return fail(Tools::ResultCode::FileMismatch, "bad magic (not a progress file)");
++
++        const std::uint32_t version  = u32_at(4);
++        const std::uint32_t n_stacks = u32_at(8);
++        const std::uint32_t n_coef   = u32_at(12);
++        if (version != kVersion)
++            return fail(Tools::ResultCode::FileMismatch,
++                "version " + std::to_string(version) + ", expected " + std::to_string(kVersion));
++        if (n_stacks != std::uint32_t(kLayerStacks))
++            return fail(Tools::ResultCode::FileMismatch,
++                "n_stacks " + std::to_string(n_stacks) + ", this binary needs " + std::to_string(kLayerStacks));
++        if (n_coef != kNumCoef)
++            return fail(Tools::ResultCode::FileMismatch,
++                "n_coef " + std::to_string(n_coef) + ", expected " + std::to_string(kNumCoef));
++        if (static_cast<unsigned long long>(file_size) != kFileSize)
++            return fail(Tools::ResultCode::FileMismatch,
++                "file size " + std::to_string(file_size) + " bytes, expected " + std::to_string(kFileSize));
++
++        // 境目と係数
++        stream.read(reinterpret_cast<char*>(buf.data() + kHeaderSize), std::streamsize(kFileSize - kHeaderSize));
++        if (!stream || stream.peek() != std::ios::traits_type::eof())
++            return fail(Tools::ResultCode::FileReadError, "cannot read the thresholds and coefficients");
++
++        // 境目は昇順(同じ値も不可)でなければならない。
++        for (int k = 0; k + 1 < kNumThresholds; ++k)
++            if (i32_at(kHeaderSize + 4 * std::size_t(k)) >= i32_at(kHeaderSize + 4 * std::size_t(k + 1)))
++                return fail(Tools::ResultCode::FileMismatch,
++                    "thresholds are not ascending at index " + std::to_string(k));
++
++        // ここまで来たら正しいファイルなので、表に写す。
++        for (int k = 0; k < kNumThresholds; ++k)
++            thresholds[k] = i32_at(kHeaderSize + 4 * std::size_t(k));
++        const std::size_t coef_offset = kHeaderSize + 4 * std::size_t(kNumThresholds);
++        for (std::uint32_t i = 0; i < kNumCoef; ++i)
++            coef[i] = i32_at(coef_offset + 4 * std::size_t(i));
++
++        // BonaPiece 0 (BONA_PIECE_ZERO) は「駒がない」ことを表す値で、駒落ちの局面では
++        // 無い駒の席に入っている(FeatureTransformerはその列も足す)。本当の特徴ではないので、
++        // 盤と持ち駒にある駒だけを数える決まり(trainer/progress.py の z_from_board)と
++        // どの局面でも同じ z になるように、その席の係数は 0 として扱う。
++        for (IndexType sq_k = 0; sq_k < static_cast<IndexType>(SQ_NB); ++sq_k)
++            coef[static_cast<IndexType>(fe_end) * sq_k + static_cast<IndexType>(BONA_PIECE_ZERO)] = 0;
++
++        loaded = true;
++
++        std::string thresholds_string;
++        for (int k = 0; k < kNumThresholds; ++k)
++            thresholds_string += (k ? "," : "") + std::to_string(thresholds[k]);
++        sync_cout << "info string progress file loaded : n_stacks=" << n_stacks
++                  << " n_coef=" << n_coef << " thresholds=" << thresholds_string << sync_endl;
++
++        return Tools::ResultCode::Ok;
++    }
++
++    // 局面の z (係数の和) を、全部の駒について数え直して求める (単純な版)。
++    // index は FeatureTransformer が使うもの(RawFeatures::AppendActiveIndices)をそのまま使う。
++    std::int64_t ComputeZ(const Position& pos) {
++        Features::IndexList active_indices[2];
++        RawFeatures::AppendActiveIndices(pos, kRefreshTriggers[0], active_indices);
++        std::int64_t z = 0;
++        for (const auto perspective : COLOR)
++            z += Sum(active_indices[perspective]);
++        return z;
++    }
++
++    // 評価に使う z。
++    //   既定 : Accumulator に視点ごとに持っている和を足す。FeatureTransformer が accumulation と
++    //          同じ index の列で (差分更新または数え直しで) 計算したもの。
++    //          ⚠ accumulator.computed_accumulation が true になったあとで呼び出すこと。
++    //   NNUE_PROGRESS_STACKS_SIMPLE : 毎回、単純な版で数え直す。
++    //   NNUE_PROGRESS_STACKS_VERIFY : 既定の値を単純な版と比べて、食い違いを数える (確認用)。
++    static inline std::int64_t CurrentZ(const Position& pos) {
++#if defined(NNUE_PROGRESS_STACKS_SIMPLE)
++        return ComputeZ(pos);
++#else
++        const auto& accumulator = pos.state()->accumulator;
++        const std::int64_t z = accumulator.progress_z[BLACK] + accumulator.progress_z[WHITE];
++#if defined(NNUE_PROGRESS_STACKS_VERIFY)
++        const std::int64_t z_scratch = ComputeZ(pos);
++        ++verify_checks;
++        if (z != z_scratch && verify_mismatches.fetch_add(1) < 10)
++            sync_cout << "info string Error! : pb8 verify mismatch : z=" << z
++                      << " z_scratch=" << z_scratch << " sfen " << pos.sfen() << sync_endl;
++#endif
++        return z;
++#endif
++    }
++
++    }  // namespace Progress
++#endif  // defined(NNUE_PROGRESS_STACKS)
++
+     // 差分計算ができるなら進める
+     static void UpdateAccumulatorIfPossible(const Position& pos) {
+         networks().feature_transformer.UpdateAccumulatorIfPossible(pos);
+@@ -312,6 +487,11 @@ namespace {
+ #if defined(SFNNwoPSQT)
+         const auto bucket = stack_index_for_nnue(pos);
+         const auto output = networks().network[bucket].Propagate(transformed_features, buffer);
++#elif defined(NNUE_PROGRESS_STACKS)
++        // [pb8] 進行度の和 z から組を決めて、その組の後ろの層を使う。
++        // (Transform()のあとなので、accumulator は計算済み。)
++        const auto bucket = Progress::StackIndex(Progress::CurrentZ(pos));
++        const auto output = networks().network[bucket].Propagate(transformed_features, buffer);
+ #else
+         const auto output = networks().network[0].Propagate(transformed_features, buffer);
+ #endif
+@@ -339,6 +519,28 @@ namespace {
+         return accumulator.score;
+     }
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++    // [pb8] "pb8"コマンドの中身。現在の局面について
++    //   pb8 z=<評価に使う z> stack=<選ばれる組> z_scratch=<全部の駒について数え直した z>
++    // の形の1行を返す。(確認用のビルドでは、比べた回数と食い違った回数も付ける。)
++    std::string Progress::DebugString(const Position& pos) {
++        if (!loaded)
++            return std::string("pb8 error=") + kFileName + " is not loaded (send isready first)";
++
++        // 評価と同じ道で Accumulator (と、その中の進行度の和) を計算する。
++        ComputeScore(pos);
++
++        const std::int64_t z = CurrentZ(pos);
++        std::string line = "pb8 z=" + std::to_string(z) + " stack=" + std::to_string(StackIndex(z))
++                         + " z_scratch=" + std::to_string(ComputeZ(pos));
++#if defined(NNUE_PROGRESS_STACKS_VERIFY)
++        line += " verify_checks=" + std::to_string(verify_checks.load())
++              + " verify_mismatches=" + std::to_string(verify_mismatches.load());
++#endif
++        return line;
++    }
++#endif
++
+ }  // namespace NNUE
+ 
+ #if defined(USE_EVAL_HASH)
+@@ -451,6 +653,31 @@ void load_eval() {
+             Tools::exit();
+         }
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++        // [pb8] nn.bin と同じフォルダの progress.bin を読む。
++        // 無い・壊れている・形が違うときは、nn.bin の読み込みに失敗したときと同じように終了する。
++        // (黙って1組だけで動かすことはしない。)
++        {
++            const Tools::Result progress_result = [&] {
++                if (dir_name == "<internal>") {
++                    sync_cout << "info string Error! : " << NNUE::Progress::kFileName
++                              << " : this build needs EvalDir (an embedded eval file is not supported)"
++                              << sync_endl;
++                    return Tools::Result(Tools::ResultCode::FileNotFound);
++                }
++                auto abs_eval_path = Path::Combine(Directory::GetBinaryFolder(), dir_name);
++                return NNUE::Progress::Load(Path::Combine(abs_eval_path, NNUE::Progress::kFileName));
++            }();
++
++            if (progress_result.is_not_ok())
++            {
++                sync_cout << "Error! : failed to read " << NNUE::Progress::kFileName << " : "
++                          << progress_result.to_string() << sync_endl;
++                Tools::exit();
++            }
++        }
++#endif
++
+ 		// 評価関数ファイルの読み込みが完了した。
+ 		eval_loaded = true;
+     }
+diff --git a/source/eval/nnue/evaluate_nnue.h b/source/eval/nnue/evaluate_nnue.h
+index db91799..8dd858a 100644
+--- a/source/eval/nnue/evaluate_nnue.h
++++ b/source/eval/nnue/evaluate_nnue.h
+@@ -10,6 +10,7 @@
+ 
+ #include "nnue_feature_transformer.h"
+ #include "nnue_architecture.h"
++#include "nnue_progress.h"  // [pb8] NNUE_PROGRESS_STACKS を定義しないビルドでは中身は空
+ #include "../../misc.h"
+ #include "../../memory.h"
+ #include "../../shm.h"
+@@ -27,7 +28,16 @@ namespace Eval::NNUE {
+ #else
+ 	constexpr std::uint32_t kHashValue =
+ 	    FeatureTransformer::GetHashValue() ^ Network::GetHashValue();
++#if defined(NNUE_PROGRESS_STACKS)
++	// [pb8] 進行度(progress)で後ろの層(Network)を NNUE_PROGRESS_STACKS 組に分ける変種。
++	//   nn.bin は「従来と同じヘッダ + FeatureTransformer + Network × NNUE_PROGRESS_STACKS」。
++	//   ヘッダのhash値とarchitecture文字列は、1組のとき(このシンボルがないとき)と同じ。
++	//   どの組を使うかは、EvalDirに nn.bin と並べて置いた progress.bin から局面ごとに決める。
++	//   (詳しくは nnue_progress.h)
++	constexpr int kLayerStacks = Progress::kNumStacks;
++#else
+ 	constexpr int kLayerStacks = 1;
++#endif
+ #endif
+ 
+ 	// NNUE評価関数パラメーターを格納する統合構造体。
+diff --git a/source/eval/nnue/nnue_accumulator.h b/source/eval/nnue/nnue_accumulator.h
+index 94b4b1f..08ea80e 100644
+--- a/source/eval/nnue/nnue_accumulator.h
++++ b/source/eval/nnue/nnue_accumulator.h
+@@ -18,6 +18,11 @@ namespace Eval::NNUE {
+ struct alignas(64) Accumulator {
+   std::int16_t
+       accumulation[2][kRefreshTriggers.size()][kTransformedFeatureDimensions];
++#if defined(NNUE_PROGRESS_STACKS)
++  // [pb8] 進行度の係数の和 (視点ごと)。accumulationと同じときに、同じ index の列で計算する。
++  // computed_accumulation が true のときだけ意味を持つ。(nnue_progress.h)
++  std::int64_t progress_z[2];
++#endif
+   Value score = VALUE_ZERO;
+   bool computed_accumulation = false;
+   bool computed_score = false;
+diff --git a/source/eval/nnue/nnue_feature_transformer.h b/source/eval/nnue/nnue_feature_transformer.h
+index 20e165b..055f133 100644
+--- a/source/eval/nnue/nnue_feature_transformer.h
++++ b/source/eval/nnue/nnue_feature_transformer.h
+@@ -15,6 +15,7 @@
+ #include "nnue_common.h"
+ #include "nnue_architecture.h"
+ #include "features/index_list.h"
++#include "nnue_progress.h"  // [pb8] NNUE_PROGRESS_STACKS を定義しないビルドでは中身は空
+ 
+ #include <algorithm>  // std::clamp
+ #include <cstring>  // std::memset()
+@@ -528,6 +529,10 @@ class FeatureTransformer {
+ 						accumulator.accumulation[perspective][i][j] += weights_[offset + j];
+ 					}
+ 				}
++#endif
++#if defined(NNUE_PROGRESS_STACKS) && !defined(NNUE_PROGRESS_STACKS_SIMPLE)
++				// [pb8] 進行度の係数の和も、同じ index の列から数え直す。
++				accumulator.progress_z[perspective] = Progress::Sum(active_indices[perspective]);
+ #endif
+ 			}
+ 		}
+@@ -542,6 +547,13 @@ class FeatureTransformer {
+ 	void update_accumulator(const Position& pos) const {
+ 		const auto prev_accumulator = pos.state()->previous->accumulator;
+ 		auto&      accumulator      = pos.state()->accumulator;
++#if defined(NNUE_PROGRESS_STACKS) && !defined(NNUE_PROGRESS_STACKS_SIMPLE)
++		// [pb8] 1手前の進行度の係数の和 (下で差分更新に使う)。
++		const std::int64_t prev_progress_z[2] = {
++			pos.state()->previous->accumulator.progress_z[BLACK],
++			pos.state()->previous->accumulator.progress_z[WHITE],
++		};
++#endif
+ 		for (IndexType i = 0; i < kRefreshTriggers.size(); ++i) {
+ 			Features::IndexList removed_indices[2], added_indices[2];
+ 			bool                reset[2];
+@@ -595,6 +607,19 @@ class FeatureTransformer {
+ 					}
+ 				}
+ 			}
++#if defined(NNUE_PROGRESS_STACKS) && !defined(NNUE_PROGRESS_STACKS_SIMPLE)
++			// [pb8] 進行度の係数の和の差分更新。accumulationと同じ index の列を使う。
++			// reset(その視点の玉が動いた)のときは added が全部の active index なので、数え直しになる。
++			// 📝 置き場所は速さを測って決めた: accumulationの更新のあと、両方の視点をまとめて行う。
++			//     (accumulationの更新の前や、視点ごとのループの中に置くと 1〜2% 遅くなった。)
++			for (Color perspective : {BLACK, WHITE}) {
++				accumulator.progress_z[perspective] =
++					(reset[perspective]
++						? std::int64_t(0)
++						: prev_progress_z[perspective] - Progress::Sum(removed_indices[perspective]))
++					+ Progress::Sum(added_indices[perspective]);
++			}
++#endif
+ 		}
+ 
+ 		accumulator.computed_accumulation = true;
+diff --git a/source/eval/nnue/nnue_progress.h b/source/eval/nnue/nnue_progress.h
+new file mode 100644
+index 0000000..6741330
+--- /dev/null
++++ b/source/eval/nnue/nnue_progress.h
+@@ -0,0 +1,115 @@
++// This file is part of a modified version of YaneuraOu (https://github.com/yaneurao/YaneuraOu).
++// Added by binbo-shogi, 2026-11-11. Copyright (C) 2026 the binbo-shogi author.
++// License: GNU General Public License version 3 (GPL-3.0). There is NO WARRANTY.
++//
++// [pb8] 進行度(progress)による LayerStack(後ろの層の組)の選択
++//
++// NNUE_PROGRESS_STACKS (= 組の数。例: 8) を定義してビルドしたときだけ有効になる。
++//   make ... EXTRA_CPPFLAGS=-DNNUE_PROGRESS_STACKS=8
++// 定義しないビルドでは、このヘッダの中身は空で、従来と同じ動作になる。
++//
++// ■ nn.bin
++//   従来と同じヘッダ(version, hash, architecture文字列) + FeatureTransformer
++//   + Network × NNUE_PROGRESS_STACKS (1つのNetworkの並びは従来の1組のものと同じ)。
++//
++// ■ progress.bin (EvalDirに nn.bin と並べて置く。little endian)
++//   "BPRG"(4 bytes), version u32 = 1, n_stacks u32, n_coef u32 (= SQ_NB * fe_end = 125388),
++//   thresholds int32 × (n_stacks - 1), coef int32 × n_coef
++//
++// ■ 組の決め方 (整数だけで決まる)
++//   z     = Σ coef[i]    i は HalfKP(Friend) の、先手視点と後手視点の両方の active index。
++//                        FeatureTransformerが使う index (fe_end * 玉の升 + BonaPiece) と同じもの。
++//   stack = (z >= thresholds[k] である k の数)       0 .. n_stacks-1
++//
++//   BonaPiece 0 (BONA_PIECE_ZERO, 駒落ちで無い駒の席に入る値) の係数は 0 として扱う。
++//
++// ■ 計算のしかた
++//   既定        : z を視点ごとに Accumulator に持ち、FeatureTransformer の差分計算と同じ
++//                 index の列 (removed / added) で差分更新する。
++//   NNUE_PROGRESS_STACKS_SIMPLE : 評価のたびに全部の駒について数え直す (単純な版)。
++//   NNUE_PROGRESS_STACKS_VERIFY : 差分更新した z を、評価のたびに単純な版と比べる (確認用。遅い)。
++//
++// ■ 確認用のUSI拡張コマンド "pb8"
++//   現在の局面について  pb8 z=<int> stack=<int> z_scratch=<int>  を1行で出力する。
++
++#ifndef CLASSIC_NNUE_PROGRESS_H_INCLUDED
++#define CLASSIC_NNUE_PROGRESS_H_INCLUDED
++
++#include "../../config.h"
++
++#if defined(EVAL_NNUE) && defined(NNUE_PROGRESS_STACKS)
++
++#include <cstdint>
++#include <string>
++
++#include "../../misc.h"
++#include "nnue_architecture.h"
++
++#if defined(SFNNwoPSQT)
++#error "NNUE_PROGRESS_STACKS cannot be combined with SFNNwoPSQT (SFNN selects the stack by king ranks)."
++#endif
++
++#if defined(NNUE_PROGRESS_STACKS_SIMPLE) && defined(NNUE_PROGRESS_STACKS_VERIFY)
++#error "NNUE_PROGRESS_STACKS_SIMPLE and NNUE_PROGRESS_STACKS_VERIFY cannot be combined."
++#endif
++
++namespace YaneuraOu {
++namespace Eval::NNUE::Progress {
++
++	// 組の数
++	constexpr int kNumStacks = NNUE_PROGRESS_STACKS;
++	static_assert(kNumStacks >= 2 && kNumStacks <= 64, "NNUE_PROGRESS_STACKS must be in 2..64");
++
++	// 境目の数
++	constexpr int kNumThresholds = kNumStacks - 1;
++
++	// 係数の数。HalfKP(Friend)の入力の数 (81 * 1548 = 125388) でなければならない。
++	constexpr IndexType kNumCoef = RawFeatures::kDimensions;
++	static_assert(kNumCoef == 125388, "NNUE_PROGRESS_STACKS requires HalfKP (81 * 1548 inputs)");
++	static_assert(kRefreshTriggers.size() == 1, "NNUE_PROGRESS_STACKS requires a single refresh trigger");
++
++	// 進行度のファイル名
++	constexpr const char* kFileName = "progress.bin";
++
++	// progress.bin から読んだ表。
++	// load_eval()のなかで(探索が始まる前に)書き、そのあとは読むだけ。
++	struct Table {
++		alignas(kCacheLineSize) std::int32_t thresholds[kNumThresholds];
++		alignas(kCacheLineSize) std::int32_t coef[kNumCoef];
++	};
++	extern Table table;
++
++	// index の列について係数を足す。
++	// 係数は int32 で、足す数は最大 38 × 2 個なので、int64 の和は溢れない。
++	template <typename IndexListType>
++	inline std::int64_t Sum(const IndexListType& indices) {
++		std::int64_t sum = 0;
++		for (const auto index : indices)
++			sum += table.coef[index];
++		return sum;
++	}
++
++	// z から組の番号を求める。境目 thresholds[k] 以上である k の数。
++	inline int StackIndex(std::int64_t z) {
++		int stack = 0;
++		for (int k = 0; k < kNumThresholds; ++k)
++			stack += (z >= table.thresholds[k]) ? 1 : 0;
++		return stack;
++	}
++
++	// progress.bin を読み込んで検査する。
++	// 無い・壊れている・形が違うときは理由を出力して Ok 以外を返す。
++	Tools::Result Load(const std::string& file_path);
++
++	// 局面の z を、全部の駒について数え直して求める (単純な版)。
++	std::int64_t ComputeZ(const Position& pos);
++
++	// "pb8"コマンドの中身。"pb8 z=<int> stack=<int> z_scratch=<int>" の形の1行を返す。
++	std::string DebugString(const Position& pos);
++
++} // namespace Eval::NNUE::Progress
++} // namespace YaneuraOu
++
++#endif  // defined(EVAL_NNUE) && defined(NNUE_PROGRESS_STACKS)
++
++#endif // #ifndef CLASSIC_NNUE_PROGRESS_H_INCLUDED
+diff --git a/source/usi.cpp b/source/usi.cpp
+index 7de26cd..3cd66f6 100644
+--- a/source/usi.cpp
++++ b/source/usi.cpp
+@@ -38,6 +38,13 @@ void makebook(IEngine& engine, std::istringstream& is);
+ }
+ #endif
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++// [pb8] "pb8"コマンドの中身。定義は eval/nnue/evaluate_nnue.cpp にある。
++namespace Eval::NNUE::Progress {
++std::string DebugString(const Position& pos);
++}
++#endif
++
+ #endif
+ 
+ /*
+@@ -388,6 +395,16 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) {
+ 	else if (token == "e")
+         sync_cout << "eval = " << engine.evaluate() << sync_endl;
+ 
++#if defined(NNUE_PROGRESS_STACKS)
++    // [pb8] 現在の局面の進行度の和 z と、選ばれる組の番号を1行で出力する。(デバッグ用)
++    //   出力例) pb8 z=-12345 stack=3 z_scratch=-12345
++    //     z         : 評価に使う値 (Accumulatorに持っている和)
++    //     z_scratch : 全部の駒について数え直した値 (z と同じはず)
++    //   💡 "isready"で評価関数(と progress.bin)を読み込んだあとに使う。
++    else if (token == "pb8")
++        sync_cout << Eval::NNUE::Progress::DebugString(engine.get_position()) << sync_endl;
++#endif
++
+     // この局面での指し手をすべて出力
+     else if (token == "moves")
+         moves();

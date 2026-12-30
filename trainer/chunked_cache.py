@@ -62,6 +62,24 @@ def chunk_targets(manifest, args):
     return target, result
 
 
+def _stage_chunk(manifests, index, args, device, release):
+    """Task 276 (--chunk-ahead): what train_epoch does to bring one PSV chunk onto the device (wait for its decode,
+    make it resident, build the targets and the row mask, release the decoded files and start the next decode),
+    run on a helper thread while the previous chunk trains. No random numbers are drawn here."""
+    manifest = manifests[index]
+    manifests.prepare(index)
+    indices = manifest.resident(device)
+    target, result = chunk_targets(manifest, args)
+    target = target.to(device)
+    wdl = result.to(device) if result is not None else None
+    mask = manifest.vector('mask')
+    keep = torch.from_numpy(np.flatnonzero(mask).astype(np.int64)) if not mask.all() else None
+    if not mask.any():
+        raise ValueError(f'chunk {index}: empty training mask')
+    manifests.release(index, **release)
+    return indices, target, wdl, keep
+
+
 def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
                 criterion, mirror_perm, run_batches, checkpoint, paused,
                 updates, resume=None, before_update=None, validate=None, val_every=0):
@@ -88,27 +106,55 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
         if args.max_steps is not None and updates >= args.max_steps:
             break
         manifest = manifests[index]
+        t_chunk = [time.time()]     # Task 276: where a chunk's wall time goes (CHUNK_TIMING)
         # No old indices/targets/order remain in this frame at the next load.
         if device == 'cuda':
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
-        if hasattr(manifests, 'prepare'):
-            manifests.prepare(index)
-        indices = manifest.resident(device)
-        target, result = chunk_targets(manifest, args)
-        target = target.to(device)
-        wdl = result.to(device) if result is not None else None
-        mask = manifest.vector('mask')
-        keep = torch.from_numpy(np.flatnonzero(mask).astype(np.int64)) if not mask.all() else None
-        if not mask.any():
-            raise ValueError(f'chunk {index}: empty training mask')
-
+        chunk_ahead = getattr(args, 'chunk_ahead', False) and hasattr(manifests, 'release')
+        cursor_before_load = saved.get('cursor', 0) if index == first else 0
         if hasattr(manifests, 'release'):
-            cursor_before_load = saved.get('cursor', 0) if index == first else 0
             remaining_updates = (manifest.rows-cursor_before_load + args.batch_size-1)//args.batch_size
             ahead = args.max_steps is None or updates + remaining_updates < args.max_steps
-            # 10/26: also decode the next epoch's first chunk while the last one trains (the GPU waited ~1 min per epoch)
-            manifests.release(index, ahead=ahead, wrap=epoch < args.epochs)
+        staged = getattr(manifests, 'staged', None) if chunk_ahead else None
+        if staged is not None:
+            # Task 276: the helper thread brought this chunk in while the previous one trained
+            manifests.staged = None
+            if staged[0] != (epoch, index) or cursor_before_load:
+                raise RuntimeError(f'chunk-ahead staged {staged[0]}, training wants {(epoch, index)}')
+            indices, target, wdl, keep = staged[1].result()
+            t_chunk += [time.time(), time.time()]
+        else:
+            if hasattr(manifests, 'prepare'):
+                manifests.prepare(index)
+            t_chunk.append(time.time())
+            indices = manifest.resident(device)
+            t_chunk.append(time.time())
+            target, result = chunk_targets(manifest, args)
+            target = target.to(device)
+            wdl = result.to(device) if result is not None else None
+            mask = manifest.vector('mask')
+            keep = torch.from_numpy(np.flatnonzero(mask).astype(np.int64)) if not mask.all() else None
+            if not mask.any():
+                raise ValueError(f'chunk {index}: empty training mask')
+            if hasattr(manifests, 'release'):
+                # 10/26: also decode the next epoch's first chunk while the last one trains (the GPU waited ~1 min per epoch)
+                manifests.release(index, ahead=ahead, wrap=epoch < args.epochs)
+            result = mask = None
+        if chunk_ahead and ahead:
+            # the next chunk this run will train (the next epoch's first one after the last); `ahead` says this
+            # chunk ends below the update cap, so the next one is reached. Its own release decodes one further
+            # ahead under the same two rules as above, with the update count this chunk will leave.
+            nxt = (epoch, index + 1) if index + 1 < len(manifests) else (epoch + 1, 0) if epoch < args.epochs else None
+            if nxt is not None:
+                after = updates + remaining_updates
+                nxt_updates = (manifests[nxt[1]].rows + args.batch_size-1)//args.batch_size
+                release = dict(ahead=args.max_steps is None or after + nxt_updates < args.max_steps,
+                               wrap=nxt[0] < args.epochs)
+                if getattr(manifests, 'stage_pool', None) is None:
+                    from concurrent.futures import ThreadPoolExecutor
+                    manifests.stage_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='chunk-ahead')
+                manifests.staged = (nxt, manifests.stage_pool.submit(_stage_chunk, manifests, nxt[1], args, device, release))
 
         def order_for_chunk():
             order = torch.randperm(manifest.rows, generator=generator)
@@ -129,6 +175,7 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
             cursor, loss_so_far = 0, 0.0
         end = (min(len(order), cursor + (args.max_steps - updates) * args.batch_size)
                if args.max_steps is not None else len(order))
+        t_chunk.append(time.time())
 
         def on_batch(next_start, loss):
             nonlocal updates, last_ckpt
@@ -152,6 +199,7 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
         entry = dict(chunk=index, rows=end, train_loss=loss)
         if device == 'cuda':
             torch.cuda.synchronize()
+            t_chunk.append(time.time())
             entry.update(peak_allocated=torch.cuda.max_memory_allocated(),
                          peak_reserved=torch.cuda.max_memory_reserved())
             print(f'CUDA_CHUNK epoch={epoch} chunk={index + 1} '
@@ -162,14 +210,25 @@ def train_epoch(manifests, *, args, epoch, model, optimizer, generator, device,
             entry['validation'] = validate(index, updates)
         completed.append(entry)
         partial = end < len(order) or index + 1 < len(manifests)
-        del indices, target, result, wdl, order, keep, mask
+        del indices, target, wdl, order, keep
         if device == 'cuda':
             torch.cuda.empty_cache()
         # Always publish a chunk boundary when checkpointing is enabled, even if
         # the interval has not elapsed. Epoch-end validation/scheduler have not run yet.
-        if args.checkpoint_minutes > 0 or args.resume or args.stop_file:
+        t_chunk.append(time.time())
+        # Task 276 (--checkpoint-on-timer): the state is ~1.1 GB at width 512 and took 10-15 s per chunk (a quarter
+        # of the fused path's wall time). Then only the timer (on_batch, every --checkpoint-minutes), a stop
+        # request and the epoch's last chunk write it; a resume replays from the last timed state.
+        stop_now = bool(args.stop_file) and os.path.exists(args.stop_file)
+        on_timer = getattr(args, 'checkpoint_on_timer', False) and args.checkpoint_minutes > 0
+        if (args.checkpoint_minutes > 0 or args.resume or args.stop_file) and \
+                (not on_timer or stop_now or index + 1 == len(manifests)):
             checkpoint(progress(index + 1), updates)
             last_ckpt = time.time()
+        if len(t_chunk) == 6:
+            print('CHUNK_TIMING epoch=%d chunk=%d prepare=%.2f resident=%.2f targets_order=%.2f train=%.2f '
+                  'validate_free=%.2f checkpoint=%.2f' % (epoch, index + 1, *(b - a for a, b in zip(
+                      t_chunk, t_chunk[1:] + [time.time()]))), flush=True)
         if args.stop_file and os.path.exists(args.stop_file):
             raise paused()
 

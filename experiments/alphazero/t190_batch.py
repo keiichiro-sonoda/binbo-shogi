@@ -62,7 +62,7 @@ def main():
     if dirty:
         raise RuntimeError(f"code is dirty; commit first:\n{dirty}")
     env = dict(os.environ, PYTHONPATH=str(repo))
-    print(f"T190_ANCHORS {std_frame.ANCHORS}", flush=True)
+    print(f"T190_ANCHORS {std_frame.ANCHORS_TASK203}", flush=True)
     got, threads = {}, []
     for arm, (batch, lr, epochs) in ARMS.items():
         name = f"{TAG}_{arm}"

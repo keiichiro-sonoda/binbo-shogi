@@ -79,7 +79,7 @@ def preflight():
         raise SystemExit("T255: L4 chunk names are not 432 unique t255_ names")
     there = [x for x in names if (logs / x).exists() or (logs / x).with_suffix(".tsv.part").exists()]
     print(f"T255_PREFLIGHT ok arms=9 l4_chunks=432 games=43200 nodes={std_frame.NODES // DIV} "
-          f"anchors={ {a: v // DIV for a, v in std_frame.ANCHORS.items()} } already_there={len(there)} "
+          f"anchors={ {a: v // DIV for a, v in std_frame.ANCHORS_TASK203.items()} } already_there={len(there)} "
           f"parallel={PARALLEL}", flush=True)
 
 

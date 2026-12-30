@@ -33,7 +33,7 @@ def full_models(logs):
     for p in sorted(logs.glob("s280_*_tanuki56000_c00_*")):
         stem = p.name[len("s280_"):].split("_tanuki56000")[0]
         name, fv = (stem[:-5], int(stem[-2:])) if stem.endswith(("_fv11",)) else (stem, std_frame.FV_DEFAULT)
-        tsvs = [t for s, seeds in std_frame.SEED_SETS.items() for a, n in std_frame.ANCHORS.items()
+        tsvs = [t for s, seeds in std_frame.SEED_SETS.items() for a, n in std_frame.ANCHORS_TASK203.items()
                 for t in std_frame.tsv_names(logs, name, a, fv, seeds, s, n)]
         if all(t106.complete(t) for t in tsvs):
             out[stem] = (name, fv)
@@ -47,7 +47,7 @@ def chunk_list(name, fv, div, sets=None):
     fv_opt = [] if fv == std_frame.FV_DEFAULT else ["--a-opt", f"FV_SCALE={fv}"]
     out = []
     for set_name, seeds in sets.items():
-        for anchor, nodes in std_frame.ANCHORS.items():
+        for anchor, nodes in std_frame.ANCHORS_TASK203.items():
             bin_b, eval_b = anchors[anchor]
             prefix = f"L{div}{set_name}"
             for s, tsv in zip(seeds, std_frame.tsv_names(logs, name, anchor, fv, seeds, prefix, nodes // div)):

@@ -64,7 +64,7 @@ def main():
     env = dict(os.environ, PYTHONPATH=str(repo))
     while not (data / GPU_FREE).exists():
         time.sleep(120)
-    print(f"T193_ANCHORS {std_frame.ANCHORS}", flush=True)
+    print(f"T193_ANCHORS {std_frame.ANCHORS_TASK203}", flush=True)
     got, threads = {}, []
     for arm, extra in ARMS.items():
         name = f"{TAG}_{arm}"

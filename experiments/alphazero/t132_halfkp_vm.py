@@ -73,7 +73,7 @@ def main():
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True,
                           check=True).stdout.strip()
     env = dict(os.environ)
-    print(f"T132_PREFLIGHT_OK head={head} control={CONTROL} anchors={std_frame.ANCHORS} args={VM_ARGS}", flush=True)
+    print(f"T132_PREFLIGHT_OK head={head} control={CONTROL} anchors={std_frame.ANCHORS_TASK203} args={VM_ARGS}", flush=True)
     failures = []
 
     if not (model_dir / "history.json").exists():
@@ -126,7 +126,7 @@ def main():
                else "VM_NEUTRAL")
     out = logs / f"{TAG}_results.json"
     out.write_text(json.dumps({"task": 132, "git": {"head": head, "pushed": False}, "args": VM_ARGS,
-                               "anchors": std_frame.ANCHORS,
+                               "anchors": std_frame.ANCHORS_TASK203,
                                "training": {k: hist.get(k) for k in ("best_epoch", "best_val_loss", "epochs")},
                                "frame": {"pooled": pooled, "per_anchor": per}, "failures": failures,
                                "verdict": verdict}, indent=2), encoding="utf-8")

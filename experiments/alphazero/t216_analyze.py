@@ -29,7 +29,7 @@ def load(logs, name, fv, div):
     std_frame order; per-anchor slices too. div=1 is the full judgment."""
     pairs, secs, per_anchor = [], [], {}
     for set_name, seeds in std_frame.SEED_SETS.items():
-        for anchor, nodes in std_frame.ANCHORS.items():
+        for anchor, nodes in std_frame.ANCHORS_TASK203.items():
             prefix = set_name if div == 1 else f"L{div}{set_name}"
             tsvs = std_frame.tsv_names(logs, name, anchor, fv, seeds, prefix, nodes // div)
             if not all(t106.complete(t) for t in tsvs):
@@ -154,7 +154,7 @@ def main():
         "NOT_USABLE (" + ", ".join(k for k, v in ok.items() if not v) + ")"
     # per anchor: information per game-second (descriptive)
     per = {}
-    for anchor in std_frame.ANCHORS:
+    for anchor in std_frame.ANCHORS_TASK203:
         for tag, idx in (("full", 0), ("low", 1)):
             sds, secs = [], []
             for stem, d in data.items():

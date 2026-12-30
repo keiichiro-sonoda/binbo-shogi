@@ -69,7 +69,7 @@ def main():
     verdict = "DECAY_WORSE" if hi < 0 else "NOT_SHOWN"
     if not failures and lo > 0:
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             pair = parallel({"cand": lambda w=which: xeon_frame.remote_measure_sets(NAME, sets=CONF, which=w),
                              "base": lambda w=which: xeon_frame.remote_measure_sets(CAND, sets=CONF, which=w)})
             (cc, b1), (cb, b2) = pair["cand"], pair["base"]

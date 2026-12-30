@@ -199,7 +199,7 @@ def measure_all(names, env):
     if not failures and results[f'{best} - {ADOPTED}']['pooled']['ci95'][0] > 0:
         conf = {}
         cs = {'conf172': std_frame.spaced_set(20295000)}
-        for label, which in [('routine', std_frame.ANCHORS), ('micro', std_frame.CONFIRM_ANCHORS)]:
+        for label, which in [('routine', std_frame.ANCHORS_TASK203), ('micro', std_frame.CONFIRM_ANCHORS_TASK203)]:
             base, b1 = std_frame.measure_sets(ADOPTED, env, sets=cs, which=which)
             cand, b2 = std_frame.measure_sets(best, env, sets=cs, which=which)
             total, per, ps, b3 = std_frame.delta_sets(cand, base, f'confirm {label} {best}')

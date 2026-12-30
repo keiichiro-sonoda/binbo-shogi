@@ -2662,16 +2662,16 @@
     "floodgate": {
       "n": 583,
       "files": [
-        "denryusen/floodgate/t142_20261019/me/records/20261019_140000_wdoor+floodgate-300-10F+komadokun_depth10+binbo_t142+20261019140006_komadokun_depth10_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_143000_wdoor+floodgate-300-10F+AobaZero_w4778_n_p800+binbo_t142+20261019143002_AobaZero_w4778_n_p800_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_150001_wdoor+floodgate-300-10F+binbo_t142+test_i5-4300U+20261019150004_binbo_t142_test_i5-4300U.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_153001_wdoor+floodgate-300-10F+Sense+binbo_t142+20261019153001_Sense_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_160000_wdoor+floodgate-300-10F+Allihn_Condenser+binbo_t142+20261019160007_Allihn_Condenser_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_163000_wdoor+floodgate-300-10F+binbo_t142+Panda+20261019163005_binbo_t142_Panda.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_173000_wdoor+floodgate-300-10F+binbo_t142+komadokun_depth10+20261019173007_binbo_t142_komadokun_depth10.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_180000_wdoor+floodgate-300-10F+elmo_WCSC27_479_1000k+binbo_t142+20261019180007_elmo_WCSC27_479_1000k_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_183001_wdoor+floodgate-300-10F+Owlet_v2_peta1204+binbo_t142+20261019183005_Owlet_v2_peta1204_binbo_t142.csa",
-        "denryusen/floodgate/t142_20261019/me/records/20261019_193001_wdoor+floodgate-300-10F+binbo_t142+FlatEarth+20261019193009_binbo_t142_FlatEarth.csa"
+        "denryusen/floodgate/t142_20261019/me/records/20261019_140000_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019140006_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_143000_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019143002_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_150001_wdoor+floodgate-300-10F+binbo_t142+<opponent>+20261019150004_binbo_t142_<opponent>.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_153001_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019153001_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_160000_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019160007_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_163000_wdoor+floodgate-300-10F+binbo_t142+<opponent>+20261019163005_binbo_t142_<opponent>.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_173000_wdoor+floodgate-300-10F+binbo_t142+<opponent>+20261019173007_binbo_t142_<opponent>.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_180000_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019180007_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_183001_wdoor+floodgate-300-10F+<opponent>+binbo_t142+20261019183005_<opponent>_binbo_t142.csa",
+        "denryusen/floodgate/t142_20261019/me/records/20261019_193001_wdoor+floodgate-300-10F+binbo_t142+<opponent>+20261019193009_binbo_t142_<opponent>.csa"
       ],
       "gamePly": {
         "n": 583,

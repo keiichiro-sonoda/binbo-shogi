@@ -47,7 +47,6 @@ R を確認の組 conf154 (`spaced_set(20287000)`, 新しい序盤) で測った
 ## 採用する場合
 
 - yane 用 nn.bin の sha256: `d1a1cb49b3075eb15b570f13e1aa974044552d44d8c78cb757d04348853d383f` (`eval_dirs/task154_R_result30`)。
-- 大会設定 (`tools/denryusen/prod_start.sh`, `gen_config.py`, `check_kachi.py`, runbook) の差し替えは作者の承認後に行う。
 - 次の手: 新しい採用 eval でもう一度自己対局して絞る (2 回目)。データ量を増やす (15 万局 → 30〜60 万局)。勝敗の割合を振る。
 
 ## ファイル

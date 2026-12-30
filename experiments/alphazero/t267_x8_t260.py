@@ -60,7 +60,7 @@ PREFIX = "t267_"
 CAND, REF = t260.FIN, t260.ADOPTED                 # task260_fin_c64x2-lrdecay, task247_fin_c0-31-lrdecay
 MUL = 8
 NODES = MUL * std_frame.NODES                      # 800,000 for both evals
-X8 = {a: MUL * n for a, n in std_frame.ANCHORS.items()}   # tanuki 448k, aoba 160k (chunk order; 8 chunks each)
+X8 = {a: MUL * n for a, n in std_frame.ANCHORS_TASK203.items()}   # tanuki 448k, aoba 160k (chunk order; 8 chunks each)
 SET = t253.SET                                     # {"conf253": spaced_set(20353000)}: the adopted eval played it
 #                                                    at 8x on 11/6 (Task 253), the candidate never
 PER_ANCHOR = 8 * (std_frame.CHUNK // 2)            # 400 opening pairs per yardstick

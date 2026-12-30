@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Task 235: does a search parameter's shallow optimum hold at deeper searches? (reports/task235_depth_transfer.md)
 
-Self-play of the tune build (tools/tune, YaneuraOu 9.41 with search constants as USI options) with F512 on both sides,
+Self-play of the tune build (its tool is not in the public repository; YaneuraOu 9.41 with search constants as USI options) with F512 on both sides,
 fixed nodes, Threads 1, USI_Hash 64 on both sides. For each parameter, three values (minus, zero = default, plus) are
 played as a triangle: plus vs minus (pm), zero vs plus (zp), zero vs minus (zm), at 12.5k, 100k and 400k nodes on the
 same fresh openings (seeds 20350000.., nested: the first 250 openings at every stage). An A/A arm (default vs default,

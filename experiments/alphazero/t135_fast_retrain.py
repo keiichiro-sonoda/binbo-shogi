@@ -99,7 +99,7 @@ def main():
           + " ".join(f"{n}={d['delta_elo']:+.1f}" for n, d in per.items()), flush=True)
     verdict = "INVALID" if failures else "FAST_WORSE" if hi < 0 else "FAST_BETTER" if lo > 0 else "FAST_OK"
     out = logs / f"{TAG}_results.json"
-    out.write_text(json.dumps({"task": 135, "git": {"head": head}, "anchors": std_frame.ANCHORS,
+    out.write_text(json.dumps({"task": 135, "git": {"head": head}, "anchors": std_frame.ANCHORS_TASK203,
                                "training": {k: hist.get(k) for k in ("best_epoch", "best_val_loss", "epochs")},
                                "epoch_secs": secs, "adopted_best_val_loss": ad_hist.get("best_val_loss"),
                                "primary": {"pooled": pooled, "per_anchor": per}, "failures": failures,

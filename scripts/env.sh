@@ -7,7 +7,17 @@
 # ~/binbo-shogi-data (persistent, outside any git repo). KP caches may stay in
 # /tmp (regenerable in minutes via trainer/prepare_data).
 
-export DATA_ROOT="${DATA_ROOT:-$HOME/binbo-shogi-data}"   # exported: jobs started through scripts/job_queue.sh read it
+export DATA_ROOT="${DATA_ROOT:-$HOME/binbo-shogi-data}"   # exported: job_queue.sh jobs use it (10/29, a GPU job could not queue its Xeon jobs)
+
+# The worker machine's ssh alias and data directory (BINBO_WORKER_HOST, BINBO_WORKER_DATA) and the folder of the public
+# chunks on the external disk (BINBO_EXT_CHUNKS), kept outside git. What is
+# already in the environment wins.
+if [ -f "$DATA_ROOT/worker.env" ]; then
+  while IFS='=' read -r _k _v; do
+    case "$_k" in BINBO_WORKER_*|BINBO_EXT_CHUNKS) [ -n "${!_k:-}" ] || export "$_k=$_v" ;; esac
+  done < "$DATA_ROOT/worker.env"
+  unset _k _v
+fi
 
 # Teacher engine (Gikou v2.0.2) — binary + params live together (engine cwd = dir).
 export GIKOU="$DATA_ROOT/engines/gikou/gikou"

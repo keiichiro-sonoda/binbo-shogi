@@ -5,7 +5,7 @@
 # utilisation at 91 W of 165 W with one CPU thread saturated. Nothing trained here is kept.
 #   usage: t271_gpu_share.sh <copies> <steps> [extra trainer args...]
 #   prints T271 copies=<k> steps=<n> wall_s=<..> per copy and the mean GPU power / utilisation over the run.
-# Each copy gets its own two P cores (12-15, 8-11, 4-7); CPU 0-3 stay free. Run with pin_trainer.sh stopped.
+# Each copy gets its own two P cores (12-15, 8-11, 4-7); CPU 0-3 stay free. Run with nothing that re-pins the trainers.
 set -u
 cd "$(dirname "$0")/../.."
 source scripts/env.sh >/dev/null

@@ -238,7 +238,7 @@ def main():
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True,
                           check=True).stdout.strip()
     env = dict(os.environ)
-    print(f"T128_PREFLIGHT_OK head={head} control={CONTROL} anchors={std_frame.ANCHORS}", flush=True)
+    print(f"T128_PREFLIGHT_OK head={head} control={CONTROL} anchors={std_frame.ANCHORS_TASK203}", flush=True)
     failures = []
 
     if not (work / "labels/meta.json").exists():
@@ -306,7 +306,7 @@ def main():
                else "QS_RELABEL_NEUTRAL")
     out = logs / f"{TAG}_results.json"
     out.write_text(json.dumps({"task": 128, "git": {"head": head, "pushed": False}, "labels": stats,
-                               "anchors": std_frame.ANCHORS, "control_best_val_loss": ctrl_hist.get("best_val_loss"),
+                               "anchors": std_frame.ANCHORS_TASK203, "control_best_val_loss": ctrl_hist.get("best_val_loss"),
                                "arms": {a: {k: v for k, v in r.items() if k != "rows"} for a, r in results.items()},
                                "c_minus_d": {"pooled": cd, "per_anchor": cd_per},
                                "failures": failures, "verdict": verdict}, indent=2), encoding="utf-8")

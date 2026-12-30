@@ -146,6 +146,8 @@ def export_qat(args, config) -> int:
     Task 149: asymmetric hidden widths use the explicit BNQ2 header in quant_format.
     Task 269: a stacked model writes BNQ3 (quant_format): w0..b2 once per stack, each the
     quantized shared + delta, then the progress file. binbo's Rust forward does not read it."""
+    if config.get("halfka_hm"):   # Task 305: BNNQ and binbo_to_yane are HalfKP only
+        raise ValueError("a HalfKA_hm2 model: export it with experiments/net_shape/export_shapes.py")
     fd = int(config["feature_dim"])
     hidden = int(config["hidden_dim"])
     hidden2 = int(config.get("hidden_dim2", hidden))  # Task 149

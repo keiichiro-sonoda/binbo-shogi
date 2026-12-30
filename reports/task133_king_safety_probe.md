@@ -3,7 +3,7 @@
 日付: 2026-10-17。マシン: 14700KF (Xubuntu)。コード: `experiments/alphazero/t133_king_safety_probe.py`。結果: `~/binbo-shogi-data/work/task133/` (`evals.tsv`, `analyze.txt`)。
 
 ## 動機
-- floodgate の負け (10/16 4 局目, 対 Gokaku): binbo は攻めを +500〜+970 と見たが相手は互角〜後手よしと見ていて, 反撃で詰まされた。
+- floodgate の負け (10/16 の 1 局): binbo は攻めを +500〜+970 と見たが相手は互角〜後手よしと見ていて, 反撃で詰まされた。
 - binbo は玉を囲いに深く入れない (60 手目に 5 筋から 3 筋以上離れた玉 13% vs 強いソフト 43%, 定跡ありでも同じ)。
 
 ## 方法

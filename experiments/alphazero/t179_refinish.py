@@ -111,7 +111,7 @@ def main():
     if ok and not failures:
         best = max(ok, key=lambda n: results[n]["pooled"]["delta_elo"])
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             got = parallel({"base": lambda w=which: xeon_frame.remote_measure_sets(ADOPTED, sets=CONF, which=w),
                             "cand": lambda w=which: std_frame.measure_sets(best, env, sets=CONF, which=w)})
             (cb, b1), (cc, b2) = got["base"], got["cand"]

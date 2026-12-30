@@ -1,0 +1,101 @@
+diff -ruN orig/source/eval/nnue/nnue_feature_transformer.h A/source/eval/nnue/nnue_feature_transformer.h
+--- orig/source/eval/nnue/nnue_feature_transformer.h	2026-06-24 18:22:26.000000000 +0900
++++ A/source/eval/nnue/nnue_feature_transformer.h	2026-11-26 05:27:27.937200369 +0900
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>  // std::clamp
+ #include <cstring>  // std::memset()
++#include <type_traits>
+ 
+ namespace YaneuraOu {
+ namespace Eval::NNUE {
+@@ -219,7 +220,7 @@
+ 	// Convert input features
+ 	// 入力特徴量を変換する
+ 	void Transform(const Position& pos, OutputType* output, bool refresh) const {
+-		if (refresh || !UpdateAccumulatorIfPossible(pos)) {
++		if (refresh || (!UpdateAccumulatorIfPossible(pos) && !update_from_ancestor(pos))) {
+ 			refresh_accumulator(pos);
+ 		}
+ 		const auto& accumulation = pos.state()->accumulator.accumulation;
+@@ -537,6 +538,80 @@
+ 		accumulator.computed_score = false;
+ 	}
+ 
++	// binbo: build the accumulator from the nearest computed ancestor (at most kMaxBack moves back).
++	// Returns false (caller does a full refresh) when there is none, or a null move / root is on the way.
++	bool update_from_ancestor(const Position& pos) const {
++		static_assert(kRefreshTriggers.size() == 1);
++		// binbo: the index rule below is HalfKP<kFriend>'s (no mirroring); other feature sets must not take this path (review 1, middle)
++		static_assert(std::is_same_v<RawFeatures, Features::FeatureSet<Features::HalfKP<Features::Side::kFriend>>>,
++		              "update_from_ancestor / refresh_from_cache assume HalfKP<kFriend>");
++		constexpr int kMaxBack = 4;
++		StateInfo* now = pos.state();
++		const StateInfo* chain[kMaxBack];
++		int n = 0;
++		const StateInfo* s = now;
++		for (;;) {
++			if (n == kMaxBack || s->pliesFromNull == 0) return false;  // too far, or null move / root
++			chain[n++] = s;
++			const StateInfo* prev = s->previous;
++			if (!prev) return false;
++			if (prev->accumulator.computed_accumulation) break;
++			s = prev;
++		}
++		const auto& anc = chain[n - 1]->previous->accumulator;
++		auto& accumulator = now->accumulator;
++		bool need_refresh[2] = {false, false};
++		for (int k = 0; k < n; ++k) {
++			const auto& dp = chain[k]->dirtyPiece;
++			for (int i = 0; i < dp.dirty_num; ++i)
++				if (dp.pieceNo[i] >= PIECE_NUMBER_KING) need_refresh[dp.pieceNo[i] - PIECE_NUMBER_KING] = true;
++		}
++		Features::IndexList active_indices[2];
++		if (need_refresh[BLACK] || need_refresh[WHITE])
++			RawFeatures::AppendActiveIndices(pos, kRefreshTriggers[0], active_indices);
++		for (Color perspective : {BLACK, WHITE}) {
++#if defined(VECTOR)
++			constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
++			auto accumulation = reinterpret_cast<vec_t*>(&accumulator.accumulation[perspective][0][0]);
++			auto add = [&](IndexType index) {
++				auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * index]);
++				for (IndexType j = 0; j < kNumChunks; ++j) accumulation[j] = vec_add_16(accumulation[j], column[j]);
++			};
++			auto sub = [&](IndexType index) {
++				auto column = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * index]);
++				for (IndexType j = 0; j < kNumChunks; ++j) accumulation[j] = vec_sub_16(accumulation[j], column[j]);
++			};
++#else
++			auto add = [&](IndexType index) {
++				for (IndexType j = 0; j < kHalfDimensions; ++j) accumulator.accumulation[perspective][0][j] += weights_[kHalfDimensions * index + j];
++			};
++			auto sub = [&](IndexType index) {
++				for (IndexType j = 0; j < kHalfDimensions; ++j) accumulator.accumulation[perspective][0][j] -= weights_[kHalfDimensions * index + j];
++			};
++#endif
++			if (need_refresh[perspective]) {
++				std::memcpy(accumulator.accumulation[perspective][0], biases_, kHalfDimensions * sizeof(BiasType));
++				for (const auto index : active_indices[perspective]) add(index);
++				continue;
++			}
++			std::memcpy(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], kHalfDimensions * sizeof(BiasType));
++			// same index rule as HalfKP<kFriend>::AppendChangedIndices with the current king square (it did not move)
++			const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
++			const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++			for (int k = n - 1; k >= 0; --k) {
++				const auto& dp = chain[k]->dirtyPiece;
++				for (int i = 0; i < dp.dirty_num; ++i) {
++					if (dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;
++					sub(static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
++					add(static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
++				}
++			}
++		}
++		accumulator.computed_accumulation = true;
++		accumulator.computed_score = false;
++		return true;
++	}
++
+ 	// Calculate cumulative value using difference calculation
+ 	// 差分計算を用いて累積値を計算する
+ 	void update_accumulator(const Position& pos) const {

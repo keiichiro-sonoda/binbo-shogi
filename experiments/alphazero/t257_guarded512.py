@@ -49,7 +49,7 @@ D_ARMS = [n for n in ARMS if "D" in CELL[n][0]]                   # data x2 (chu
 SETS_OLD = dict(t247.SETS)                                        # f247fresh = spaced_set(20347000), Task 247's answers
 SETS_NEW = {f"cf{b // 1000 % 1000}": std_frame.spaced_set(b) for b in (20570000, 20571000)}   # cf570, cf571
 SETS = {**SETS_OLD, **SETS_NEW}
-ROUTINE = dict(std_frame.ANCHORS)                                 # tanuki 56k, aoba 20k (the method's yardsticks)
+ROUTINE = dict(std_frame.ANCHORS_TASK203)                                 # tanuki 56k, aoba 20k (the method's yardsticks)
 N_OPEN = len(SETS) * 8 * (std_frame.CHUNK // 2) * len(ROUTINE)    # 2,400 opening pairs per arm, as in Task 256
 ENGINE = "engines/yaneuraou_wide/wide-avx2"                       # the answers' build (t219_wide.ENGINE_XEON)
 BOOT, BOOT_SEED = 10000, 20571107

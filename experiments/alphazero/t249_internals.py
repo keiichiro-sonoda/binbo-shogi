@@ -3,7 +3,7 @@
 
 Task 248 の局面と特徴 (work/task248) と整数の推論 (t248_piece_values.forward) を使う。
   python t249_internals.py asym <モデル...>   # 自分と相手の駒の非対称を, 経路 (手番側 / 相手側の accumulator) に分ける
-結果は logs/task249_<名前>.json に足していく。記録は reports/night_2026-11-04.md。
+結果は logs/task249_<名前>.json に足していく。記録は reports/task249_internals.md。
 """
 from __future__ import annotations
 
@@ -730,7 +730,7 @@ def wr(cp):
 
 
 def proxy(names):
-    """対局なしの代理の指標 3 つ (事前の書き付けは reports/night_2026-11-04.md, Elo は見ない)。"""
+    """対局なしの代理の指標 3 つ (事前の書き付けは夜の日誌 (公開していない), 結果は reports/task249_internals.md, Elo は見ない)。"""
     f_stm, f_non, M = load2()
     pf_stm = np.load(WORK2 / "probe_f_stm.npy")[N_TRAIN:]
     pf_non = np.load(WORK2 / "probe_f_non.npy")[N_TRAIN:]

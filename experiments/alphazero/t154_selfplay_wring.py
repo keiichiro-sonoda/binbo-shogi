@@ -99,7 +99,7 @@ def main():
         best = max(ok, key=lambda x: results[x]["pooled"]["delta_elo"])
         cs = {CONF_PREFIX: std_frame.spaced_set(20287000)}
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             cb, b1 = std_frame.measure_sets(ADOPTED, env, sets=cs, which=which)
             cc, b2 = std_frame.measure_sets(best, env, sets=cs, which=which)
             ct, cper, _ps, b3 = std_frame.delta_sets(cc, cb, f"confirm {label} ({best} - {ADOPTED})")

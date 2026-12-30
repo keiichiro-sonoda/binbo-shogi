@@ -431,7 +431,7 @@
   - **Task 054 地固め完了**: dlshogi `model-dr2_exhi.onnx` を 4060 Ti で動作(cshogi.dlshogi 特徴 + onnxruntime-gpu cu12, **5287 pos/sec,
     VRAM 2.8GB, 8M ~25-30分**)。勝率→cp 変換 `cp=600·logit(v) clamp5000`。re-score 5000局面で dlshogi cp vs Gikou cp =
     符号一致 decisive 0.975/相関 0.927/中央差 456cp(dlshogi が鋭い)。スクリプト `trainer/dlshogi_rescore.py`。
-    ライセンス: 私的使用無償(山岡氏著作, 追加学習/転用/再配布 禁止)、ユーザー同意済み、生徒重みは非コミット。
+    ライセンス: 私的使用無償(dlshogi の作者 TadaoYamaoka の著作, 追加学習/転用/再配布 禁止)、生徒重みは非コミット。
   - **Task 055 実施 = 教師のみ差し替え再蒸留 → 全レベルで悪化、不採用**。`reports/task055_dlshogi_distill.md`。
     8M を整列付きで全 re-score(`--cache-dir`, gikou-eval==cache assert)→ `train_nnue --eval-npy` で教師ラベルだけ dlshogi に。
     棋力(同一探索部, 同一seed 36局/Lv): dlshogi 教師版 Lv1 54.2/Lv2 22.2/Lv3 12.5/Lv4 9.7% = **技巧2 教師版(69.4/44.4/20.8/13.9)

@@ -68,7 +68,7 @@ def same_setup(logs, a, b):
     commands) apart from the candidate's eval dir: the pairing check that delta_sets (openings, colours) does not do."""
     diffs = 0
     for set_name, seeds in std_frame.SEED_SETS.items():
-        for anchor, nodes in std_frame.ANCHORS.items():
+        for anchor, nodes in std_frame.ANCHORS_TASK203.items():
             for pa, pb in zip(*(std_frame.tsv_names(logs, n, anchor, std_frame.FV_DEFAULT, seeds, set_name, nodes)
                                 for n in (a, b))):
                 ha, hb = (p.read_text(encoding="utf-8").splitlines()[:2] for p in (pa, pb))

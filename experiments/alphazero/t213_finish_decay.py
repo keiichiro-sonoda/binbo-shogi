@@ -91,7 +91,7 @@ def main():
     adopt = "KEEP F204"
     if not failures and verdicts["FD"] == "HELPS":
         name, conf = f"{TAG}_FD", {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             pair = parallel({"cand": lambda w=which: xeon_frame.remote_measure_sets(name, sets=CONF, which=w),
                              "base": lambda w=which: xeon_frame.remote_measure_sets("task205_F204", sets=CONF, which=w)})
             (cc, b1), (cb, b2) = pair["cand"], pair["base"]

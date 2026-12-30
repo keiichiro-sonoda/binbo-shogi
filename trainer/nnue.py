@@ -10,9 +10,11 @@ from torch.nn import functional as F
 try:
     from . import kp
     from . import progress as progress_mod
+    from . import halfka_hm as hm_mod
 except ImportError:
     import kp
     import progress as progress_mod
+    import halfka_hm as hm_mod
 
 
 DEFAULT_EVAL_SCALE_CP = 600.0
@@ -75,9 +77,20 @@ def fold_ft_factor(state: dict) -> dict:
     factor = state.pop("ft_factor")
     w = state["feature_transform.weight"]
     fd = w.shape[1]
-    band = w[:kp.VIEW_DIM].reshape(kp.SQUARE_NB, kp.FEATURES_PER_KING, fd) + factor.unsqueeze(0)
-    state["feature_transform.weight"] = torch.cat([band.reshape(kp.VIEW_DIM, fd), w[kp.VIEW_DIM:]], dim=0)
+    kings, per_king, view = ft_geometry(factor.shape[0])
+    band = w[:view].reshape(kings, per_king, fd) + factor.unsqueeze(0)
+    state["feature_transform.weight"] = torch.cat([band.reshape(view, fd), w[view:]], dim=0)
     return state
+
+
+def ft_geometry(per_king: int) -> tuple[int, int, int]:
+    """(king squares, rows per king, band rows) of the feature table, told apart by the factorizer's row count:
+    shared HalfKP (81, 2182, 176742) or Task 305's HalfKA_hm2 (45, 1629, 73305)."""
+    if per_king == kp.FEATURES_PER_KING:
+        return kp.SQUARE_NB, kp.FEATURES_PER_KING, kp.VIEW_DIM
+    if per_king == hm_mod.E_KING:
+        return hm_mod.HM_KINGS, hm_mod.E_KING, hm_mod.HM_DIM
+    raise ValueError(f"no feature table with {per_king} rows per king")
 
 
 # Task 269: per-stack deltas of the later layers, [stacks, *shape of the shared tensor].
@@ -303,6 +316,7 @@ class QATSharedNNUE(nn.Module):
         lazy_ft_adam: bool = False,
         stacks: int = 1,
         progress=None,
+        halfka_hm: bool = False,
     ) -> None:
         super().__init__()
         self.feature_dim = feature_dim
@@ -326,12 +340,21 @@ class QATSharedNNUE(nn.Module):
         self.pad_idx = pad_idx
         if self.tied:
             self.register_buffer("collapse_map", torch.as_tensor(tie_collapse_map, dtype=torch.long))
+        # Task 305: HalfKA_hm2 (trainer/halfka_hm.py). The inputs stay shared HalfKP indices; the collapse map sends
+        # them (and the king pair codes appended by expand_hm) to HalfKA_hm2 rows. Off: HalfKP's geometry as before.
+        self.halfka_hm = halfka_hm
+        if halfka_hm and not (self.tied and total_features == hm_mod.HM_TOTAL
+                              and len(tie_collapse_map) == hm_mod.MAP_LEN and stacks == 1):
+            raise ValueError("halfka_hm needs the HalfKA_hm2 collapse map, HM_TOTAL rows and one stack")
+        self.ft_kings, self.ft_k, self.ft_view = (
+            (hm_mod.HM_KINGS, hm_mod.E_KING, hm_mod.HM_DIM) if halfka_hm
+            else (kp.SQUARE_NB, kp.FEATURES_PER_KING, kp.VIEW_DIM))
         self.feature_transform = nn.EmbeddingBag(emb_rows, feature_dim, mode="sum",
                                                  sparse=False, padding_idx=pad_idx)
         self.ft_bias = nn.Parameter(torch.zeros(feature_dim))
         self.factorize = factorize
         if factorize:
-            self.ft_factor = nn.Parameter(torch.zeros(kp.FEATURES_PER_KING, feature_dim))
+            self.ft_factor = nn.Parameter(torch.zeros(self.ft_k, feature_dim))
         self.dropout = nn.Dropout(dropout)
         self.l0 = nn.Linear(2 * feature_dim, hidden_dim)
         self.l1 = nn.Linear(hidden_dim, self.hidden_dim2)
@@ -373,8 +396,27 @@ class QATSharedNNUE(nn.Module):
         if not self.factorize:
             return w
         fd = w.shape[1]
-        band = w[:kp.VIEW_DIM].reshape(kp.SQUARE_NB, kp.FEATURES_PER_KING, fd) + self.ft_factor.unsqueeze(0)
-        return torch.cat([band.reshape(kp.VIEW_DIM, fd), w[kp.VIEW_DIM:]], dim=0)
+        band = w[:self.ft_view].reshape(self.ft_kings, self.ft_k, fd) + self.ft_factor.unsqueeze(0)
+        return torch.cat([band.reshape(self.ft_view, fd), w[self.ft_view:]], dim=0)
+
+    def expand_hm(self, own_flat, own_off, opp_flat, opp_off):
+        """Task 305: append the 2 + 2 king pair codes (trainer/halfka_hm.king_codes) to each position's halves.
+        Fixed counts per position (shared layout); the anchor of a half is its smallest index // 2182 (body indices
+        are below the side rows). Identity when halfka_hm is off."""
+        if not self.halfka_hm:
+            return own_flat, own_off, opp_flat, opp_off
+        b = own_off.numel()
+        own = own_flat.view(b, -1)
+        opp = opp_flat.view(b, -1)
+        a_own = own.min(1).values.div(kp.FEATURES_PER_KING, rounding_mode="floor")
+        a_opp = opp.min(1).values.div(kp.FEATURES_PER_KING, rounding_mode="floor")
+        (o1, o2), (q1, q2) = hm_mod.king_codes(a_own, a_opp)
+        own = torch.cat([own, o1.unsqueeze(1), o2.unsqueeze(1)], dim=1)
+        opp = torch.cat([opp, q1.unsqueeze(1), q2.unsqueeze(1)], dim=1)
+        n_own, n_opp = own.shape[1], opp.shape[1]
+        dev = own_flat.device
+        return (own.reshape(-1), torch.arange(0, b * n_own, n_own, dtype=torch.long, device=dev),
+                opp.reshape(-1), torch.arange(0, b * n_opp, n_opp, dtype=torch.long, device=dev))
 
     def _qw(self, w: torch.Tensor, scale: float, lim: int) -> torch.Tensor:
         return _fake_quant(w, scale, lim) if self.fake_quant else w
@@ -404,6 +446,7 @@ class QATSharedNNUE(nn.Module):
         opp_flat: torch.Tensor,
         opp_off: torch.Tensor,
     ) -> torch.Tensor:
+        own_flat, own_off, opp_flat, opp_off = self.expand_hm(own_flat, own_off, opp_flat, opp_off)
         if self.sparse_ft:
             return self._touched_features(own_flat, own_off, opp_flat, opp_off)
         ftw = self._qw(self.ft_weight(), QAT_FT_W_SCALE, QAT_I16_LIM)
@@ -421,12 +464,30 @@ class QATSharedNNUE(nn.Module):
         flat = torch.cat([own_flat, opp_flat])
         if self.tied:
             flat = self.collapse_map[flat]
+        if getattr(self, "fused_ft", False):
+            # Task 276: forward, and (with LazyFTAdam(fused_ft=True)) backward + Adam in one kernel
+            # (trainer/ft_fused.py). Same mathematics, another order of the float sums.
+            if not (self.lazy_ft_adam and self.factorize and self.fake_quant):
+                raise RuntimeError("the fused FT path needs lazy FT Adam, the factorizer and fake quantization")
+            try:
+                from .ft_fused import FusedFT
+            except ImportError:
+                from ft_fused import FusedFT
+            if not hasattr(self, "_ft_stash"):
+                self._ft_stash = {}
+            self._ft_stash["geom"] = (self.ft_k, self.ft_view)    # Task 305: the table's geometry
+            b = own_off.numel()
+            ftb = self._qw(self.ft_bias, QAT_FT_B_SCALE, QAT_I16_LIM)
+            return self.dropout(FusedFT.apply(self.feature_transform.weight, self.ft_factor, ftb, flat,
+                                              own_flat.numel() // b, opp_flat.numel() // b, QAT_FT_W_SCALE,
+                                              QAT_I16_LIM, self._ft_stash))
         rows, inverse = torch.unique(flat, return_inverse=True)
         pad = rows.numel()  # the appended zero row
         if getattr(self, "table_kernel", False):
             # Task 271: the same table, bit for bit, in one GPU kernel (trainer/ft_kernels.py).
-            if not (self.lazy_ft_adam and self.factorize and self.fake_quant):
-                raise RuntimeError("the FT table kernel needs lazy FT Adam, the factorizer and fake quantization")
+            if not (self.lazy_ft_adam and self.factorize and self.fake_quant) or self.halfka_hm:
+                raise RuntimeError("the FT table kernel needs lazy FT Adam, the factorizer and fake quantization "
+                                   "(and HalfKP)")
             try:
                 from .ft_kernels import TouchedTable
             except ImportError:
@@ -436,8 +497,8 @@ class QATSharedNNUE(nn.Module):
             w = (F.embedding(rows, self.feature_transform.weight, sparse=True) if self.lazy_ft_adam
                  else F.embedding(rows, self.feature_transform.weight))
             if self.factorize:
-                factor = F.embedding(rows.remainder(kp.FEATURES_PER_KING), self.ft_factor)
-                w = w + factor * (rows < kp.VIEW_DIM).unsqueeze(1)
+                factor = F.embedding(rows.remainder(self.ft_k), self.ft_factor)
+                w = w + factor * (rows < self.ft_view).unsqueeze(1)
             w = self._qw(w, QAT_FT_W_SCALE, QAT_I16_LIM)
             w = torch.cat([w, w.new_zeros((1, w.shape[1]))])
         if self.pad_idx is not None:

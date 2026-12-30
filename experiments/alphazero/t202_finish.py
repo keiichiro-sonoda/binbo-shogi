@@ -150,7 +150,7 @@ def main():
     verdict = "INVALID" if failures else "NO_BETTER"
     if not failures and results[f"{best}-adopted"]["pooled"]["ci95"][0] > 0:
         conf = {}
-        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS, "micro")):
+        for which, label in ((None, "routine"), (std_frame.CONFIRM_ANCHORS_TASK203, "micro")):
             # both sides on the new set, on the Xeon (its lock serialises the two frames)
             pair = parallel({"cand": lambda w=which: xeon_frame.remote_measure_sets(names[best], sets=CONF, which=w),
                              "base": lambda w=which: xeon_frame.remote_measure_sets(ADOPTED, sets=CONF, which=w)})

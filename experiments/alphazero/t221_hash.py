@@ -37,13 +37,13 @@ DEFAULT_SEC_PER_GAME = 0.903   # Task 216: task215_F1's full frames, 4,335 s of 
 def tsvs(logs, prefix):
     seeds = std_frame.SEED_SETS[SET]
     return {a: std_frame.tsv_names(logs, NAME, a, std_frame.FV_DEFAULT, seeds, prefix, n)
-            for a, n in std_frame.ANCHORS.items()}
+            for a, n in std_frame.ANCHORS_TASK203.items()}
 
 
 def chunk_list():
     _repo, data, logs, _binbo, yane, anchors = std_frame.paths()
     out = []
-    for anchor, nodes in std_frame.ANCHORS.items():
+    for anchor, nodes in std_frame.ANCHORS_TASK203.items():
         bin_b, eval_b = anchors[anchor]
         for s, tsv in zip(std_frame.SEED_SETS[SET], tsvs(logs, PREFIX)[anchor]):
             out.append((["yane-vs-yane-ex", "--a-bin", yane, "--a-eval", data / "eval_dirs" / NAME,
@@ -83,7 +83,7 @@ def main():
     new, old = tsvs(logs, PREFIX), tsvs(logs, SET)
     same, n, ds, scores = 0, 0, [], {"new": [], "old": []}
     keys = ("result", "reason", "plies", "cand_avg_nodes", "base_avg_nodes")
-    for anchor in std_frame.ANCHORS:
+    for anchor in std_frame.ANCHORS_TASK203:
         rn, _ = t106.combine(new[anchor], std_frame.CHUNK)
         ro, _ = t106.combine(old[anchor], std_frame.CHUNK)
         an, ao = raw_rows(new[anchor]), raw_rows(old[anchor])

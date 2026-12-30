@@ -33,8 +33,8 @@ import t230_x8 as t230  # noqa: E402
 
 SET = "conf232"
 CONF = {SET: std_frame.spaced_set(20332000)}
-X8C = {**t230.X8, **{a: t230.MUL * n for a, n in std_frame.CONFIRM_ANCHORS.items()}}   # tanuki, aoba, micro
-ROUTINE = tuple(std_frame.ANCHORS)
+X8C = {**t230.X8, **{a: t230.MUL * n for a, n in std_frame.CONFIRM_ANCHORS_TASK203.items()}}   # tanuki, aoba, micro
+ROUTINE = tuple(std_frame.ANCHORS_TASK203)
 WIDE, BASE = t230.WIDE, t230.BASE
 GAMES = std_frame.CHUNK * len(CONF[SET]) * len(X8C)   # 2,400 per arm
 

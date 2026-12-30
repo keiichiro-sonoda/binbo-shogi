@@ -1,0 +1,723 @@
+# binbo-shogi 2026-12-02/03: speed-ups for the 14700KF, result-identical (engines_patches/yaneuraou/README.md, reports/engine_speed_1536.md). GPL-3.0. Applies on top of combined-ABCDE-hm2-dx.diff.
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/binbo_cpu.h speed/source/binbo_cpu.h
+--- ABCDEhm2D/source/binbo_cpu.h	1970-01-01 09:00:00.000000000 +0900
++++ speed/source/binbo_cpu.h	2026-12-03 01:47:32.522657006 +0900
+@@ -0,0 +1,62 @@
++// binbo: which kernel to use on a hybrid CPU (Linux: P-cores vs E-cores). Part of a modified YaneuraOu (GPL-3.0).
++// Both kernels give the same bits; only the speed differs (measured on an i7-14700KF: the dense next layer is faster on
++// P-cores and slower on E-cores). The answer is refreshed every 1024 calls per thread from sched_getcpu().
++#pragma once
++#include <cstdint>
++#if defined(__linux__)
++#include <sched.h>
++#include <fstream>
++#include <string>
++#endif
++namespace BinboCpu {
++#if defined(__linux__)
++// bit per logical CPU listed in /sys/devices/cpu_atom/cpus (E-cores); empty on non-hybrid machines
++inline const std::uint64_t* atom_mask() {
++    static std::uint64_t m[16] = {};
++    static const bool init = [] {
++        std::ifstream f("/sys/devices/cpu_atom/cpus");
++        std::string   s;
++        if (!(f >> s)) return true;
++        std::size_t p = 0;
++        while (p < s.size()) {
++            std::size_t q = s.find(',', p);
++            if (q == std::string::npos) q = s.size();
++            const std::string r = s.substr(p, q - p);
++            // digits only (no std::stoi: the engine is built without exceptions); a malformed list gives an empty mask
++            auto num = [](const std::string& t, int& v) {
++                if (t.empty() || t.size() > 6) return false;
++                v = 0;
++                for (char ch : t) { if (ch < '0' || ch > '9') return false; v = v * 10 + (ch - '0'); }
++                return true;
++            };
++            const std::size_t d = r.find('-');
++            int a = 0, b = 0;
++            if (!num(r.substr(0, d), a) || !num(d == std::string::npos ? r.substr(0, d) : r.substr(d + 1), b)) {
++                for (auto& w : m) w = 0;
++                return true;
++            }
++            for (int c = a; c <= b && c < 1024; ++c) if (c >= 0) m[c >> 6] |= std::uint64_t(1) << (c & 63);
++            p = q + 1;
++        }
++        return true;
++    }();
++    (void)init;
++    return m;
++}
++#endif
++inline bool use_dense() {
++#if defined(BINBO_DENSE_FORCE)
++    return BINBO_DENSE_FORCE;
++#elif defined(__linux__)
++    thread_local unsigned n = 0;
++    thread_local bool     dense = true;
++    if ((n++ & 1023) == 0) {
++        const int c = sched_getcpu();
++        dense = !(c >= 0 && c < 1024 && ((atom_mask()[c >> 6] >> (c & 63)) & 1));
++    }
++    return dense;
++#else
++    return true;
++#endif
++}
++}
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/config.h speed/source/config.h
+--- ABCDEhm2D/source/config.h	2026-06-24 18:22:26.000000000 +0900
++++ speed/source/config.h	2026-12-03 01:47:32.522657006 +0900
+@@ -1,6 +1,20 @@
+ ﻿#ifndef CONFIG_H_INCLUDED
+ #define CONFIG_H_INCLUDED
+ 
++// binbo: result-identical speed-ups (engines_patches/yaneuraou, GPL-3.0; reports/engine_speed_1536.md). On by default;
++// -DBINBO_NO_SPEEDUP turns off the ones listed below (not the king-moved cache route and the one-pass cache stores of
++// the same patch, which have no switch). The accumulator fast paths are for HalfKP<kFriend> and HalfKA_hm2<kFriend> only. BINBO_PRIVATE_NET (network in private huge pages instead of POSIX shared
++// memory) is NOT on by default: it was faster for one process but slower with 20 engines at once (match load).
++#if !defined(BINBO_NO_SPEEDUP)
++#define BINBO_DENSE         // dense next layer on P-cores, sparse on E-cores (run-time choice by core type)
++#define BINBO_SORT 8        // quiet sort: partition pass, insertion for <= 8, ranks for longer prefixes
++#define BINBO_SORT_RANK
++#define BINBO_SORT_KEY32
++#define BINBO_HOIST         // quiet scoring reads the history rows once per list
++#define BINBO_DIRECT        // direct accumulator update without the full list for the king-moved side
++#define BINBO_COALESCE      // ancestor chain: one remove/add per piece
++#endif
++
+ // ============================================================
+ //
+ //  やねうら王プロジェクト
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/eval/nnue/evaluate_nnue.cpp speed/source/eval/nnue/evaluate_nnue.cpp
+--- ABCDEhm2D/source/eval/nnue/evaluate_nnue.cpp	2026-06-24 18:22:26.000000000 +0900
++++ speed/source/eval/nnue/evaluate_nnue.cpp	2026-12-02 23:30:19.503083077 +0900
+@@ -149,7 +149,11 @@
+ 	int FV_SCALE = 16; // 水匠5では24がベストらしいのでエンジンオプション"FV_SCALE"で変更可能にした。
+ 
+     // NNUE評価関数パラメーター（共有メモリまたはローカルメモリ上に配置）
++#if defined(BINBO_PRIVATE_NET)
++    LargePagePtr<NnueNetworks> private_networks;
++#else
+     SystemWideSharedConstant<NnueNetworks> shared_networks;
++#endif
+ 
+     // 評価関数ファイル名
+     const char* const kFileName = EvalFileDefaultName;
+@@ -225,7 +229,11 @@
+ 			return Tools::ResultCode::FileCloseError;
+ 
+ 		// 共有メモリに配置（同一ハッシュの共有メモリが既に存在すればそちらを参照）
++#if defined(BINBO_PRIVATE_NET)
++		private_networks = std::move(tmp);
++#else
+ 		shared_networks = SystemWideSharedConstant<NnueNetworks>(*tmp);
++#endif
+ 
+ 		return Tools::ResultCode::Ok;
+ 	}
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/eval/nnue/evaluate_nnue.h speed/source/eval/nnue/evaluate_nnue.h
+--- ABCDEhm2D/source/eval/nnue/evaluate_nnue.h	2026-06-24 18:22:26.000000000 +0900
++++ speed/source/eval/nnue/evaluate_nnue.h	2026-12-02 23:30:19.502083068 +0900
+@@ -41,11 +41,21 @@
+ 		"NnueNetworks must be trivially copyable for shared memory support");
+ 
+ 	// NNUE評価関数パラメーター（共有メモリまたはローカルメモリ上に配置）
++#if defined(BINBO_PRIVATE_NET)
++	// binbo: the network stays in this process's own large-page allocation (2 MB aligned + MADV_HUGEPAGE) instead of POSIX
++	// shared memory, where transparent huge pages are off on this machine. Same contents; only the placement differs.
++	extern LargePagePtr<NnueNetworks> private_networks;
++#else
+ 	extern SystemWideSharedConstant<NnueNetworks> shared_networks;
++#endif
+ 
+ 	// 共有メモリ上のNnueNetworksへのconst参照を返すヘルパー。
+ 	// 評価関数の呼び出しで毎回使われるので、インライン化する。
++#if defined(BINBO_PRIVATE_NET)
++	inline const NnueNetworks& networks() { return *private_networks; }
++#else
+ 	inline const NnueNetworks& networks() { return *shared_networks; }
++#endif
+ 
+ 	// 評価関数ファイル名
+ 	extern const char* const kFileName;
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/eval/nnue/layers/affine_transform_sparse_input_explicit.h speed/source/eval/nnue/layers/affine_transform_sparse_input_explicit.h
+--- ABCDEhm2D/source/eval/nnue/layers/affine_transform_sparse_input_explicit.h	2026-12-02 20:24:47.858004288 +0900
++++ speed/source/eval/nnue/layers/affine_transform_sparse_input_explicit.h	2026-12-02 22:10:03.294276650 +0900
+@@ -11,6 +11,7 @@
+ #include "../nnue_common.h"
+ #include "affine_transform.h" // For affine_transform_unaligned
+ #include "simd.h"
++#include "../../../binbo_cpu.h"
+ 
+ namespace YaneuraOu {
+ namespace Eval::NNUE::Layers {
+@@ -192,6 +193,38 @@
+ 
+ #if defined(USE_SSSE3) || USE_NEON >= 8
+ 
++#if defined(USE_AVX2) && !defined(USE_AVX512) && defined(BINBO_DENSE)
++        if constexpr (kOutputDimensions == 16 && kInputDimensions % 16 == 0 && kPaddedInputDimensions == kInputDimensions)
++        {
++            if (BinboCpu::use_dense())
++            {
++                // binbo: dense variant (no non-zero search; faster on P-cores). Zero input chunks add exactly zero and int32
++                // adds wrap, so the sums are the same bits as the sparse loop. 4 chunks (16 input bytes) go into both
++                // 128-bit lanes and each chunk is broadcast with an in-lane shuffle.
++                constexpr IndexType kNumChunks = kInputDimensions / kChunkSize;
++                const __m256i* biasvec = reinterpret_cast<const __m256i*>(biases_);
++                __m256i a0[4], a1[4];
++                a0[0] = biasvec[0]; a1[0] = biasvec[1];
++                for (int c = 1; c < 4; ++c) a0[c] = a1[c] = _mm256_setzero_si256();
++                const __m256i* w = reinterpret_cast<const __m256i*>(weights_);
++                for (IndexType i = 0; i < kNumChunks; i += 4)
++                {
++                    const __m256i v = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(input + i * kChunkSize)));
++                    const __m256i b0 = _mm256_shuffle_epi32(v, 0x00), b1 = _mm256_shuffle_epi32(v, 0x55);
++                    const __m256i b2 = _mm256_shuffle_epi32(v, 0xAA), b3 = _mm256_shuffle_epi32(v, 0xFF);
++                    Simd::m256_add_dpbusd_epi32(a0[0], b0, w[(i + 0) * 2]); Simd::m256_add_dpbusd_epi32(a1[0], b0, w[(i + 0) * 2 + 1]);
++                    Simd::m256_add_dpbusd_epi32(a0[1], b1, w[(i + 1) * 2]); Simd::m256_add_dpbusd_epi32(a1[1], b1, w[(i + 1) * 2 + 1]);
++                    Simd::m256_add_dpbusd_epi32(a0[2], b2, w[(i + 2) * 2]); Simd::m256_add_dpbusd_epi32(a1[2], b2, w[(i + 2) * 2 + 1]);
++                    Simd::m256_add_dpbusd_epi32(a0[3], b3, w[(i + 3) * 2]); Simd::m256_add_dpbusd_epi32(a1[3], b3, w[(i + 3) * 2 + 1]);
++                }
++                __m256i* outptr = reinterpret_cast<__m256i*>(output);
++                outptr[0] = _mm256_add_epi32(_mm256_add_epi32(a0[0], a0[1]), _mm256_add_epi32(a0[2], a0[3]));
++                outptr[1] = _mm256_add_epi32(_mm256_add_epi32(a1[0], a1[1]), _mm256_add_epi32(a1[2], a1[3]));
++                return;
++            }
++        }
++#endif
++
+ #if defined(USE_AVX512)
+         if constexpr (kOutputDimensions % 16 == 0)
+         {
+@@ -246,38 +279,47 @@
+             for (IndexType k = 0; k < kNumRegs; ++k)
+                 acc[k] = biasvec[k];
+ 
+-            // binbo: 4 independent accumulators (the single dependency chain was latency-bound); int32 wrapping adds,
+-            // so the result is bit-identical to the original loop. (D of engines_patches/yaneuraou, ported to the SFNN fc_0.)
+-            __m256i acc1[kNumRegs], acc2[kNumRegs], acc3[kNumRegs];
++            // binbo: kChains independent accumulator chains (the single dependency chain was latency-bound); int32
++            // wrapping adds, so the result is bit-identical to the original loop. (D of engines_patches/yaneuraou, ported
++            // to the SFNN fc_0; the chain count is a compile-time knob for measuring, BINBO_FC0_CHAINS.)
++#if defined(BINBO_FC0_CHAINS)
++            constexpr IndexType kChains = BINBO_FC0_CHAINS;
++#else
++            constexpr IndexType kChains = 4;
++#endif
++            __m256i accs[kChains][kNumRegs];
+             for (IndexType k = 0; k < kNumRegs; ++k)
+-                acc1[k] = acc2[k] = acc3[k] = _mm256_setzero_si256();
++            {
++                accs[0][k] = acc[k];
++                for (IndexType c = 1; c < kChains; ++c) accs[c][k] = _mm256_setzero_si256();
++            }
+             auto col_of = [&](IndexType i) {
+                 return reinterpret_cast<const __m256i*>(&weights_[i * kOutputDimensions * kChunkSize]); };
+             IndexType j = 0;
+-            for (; j + 4 <= count; j += 4)
++            for (; j + kChains <= count; j += kChains)
+             {
+-                const auto i0 = nnz[j], i1 = nnz[j + 1], i2 = nnz[j + 2], i3 = nnz[j + 3];
+-                const __m256i in0 = _mm256_set1_epi32(input32[i0]), in1 = _mm256_set1_epi32(input32[i1]);
+-                const __m256i in2 = _mm256_set1_epi32(input32[i2]), in3 = _mm256_set1_epi32(input32[i3]);
+-                const auto c0 = col_of(i0), c1 = col_of(i1), c2 = col_of(i2), c3 = col_of(i3);
+-                for (IndexType k = 0; k < kNumRegs; ++k)
++                for (IndexType c = 0; c < kChains; ++c)
+                 {
+-                    Simd::m256_add_dpbusd_epi32(acc[k], in0, c0[k]);
+-                    Simd::m256_add_dpbusd_epi32(acc1[k], in1, c1[k]);
+-                    Simd::m256_add_dpbusd_epi32(acc2[k], in2, c2[k]);
+-                    Simd::m256_add_dpbusd_epi32(acc3[k], in3, c3[k]);
++                    const auto    i   = nnz[j + c];
++                    const __m256i in  = _mm256_set1_epi32(input32[i]);
++                    const auto    col = col_of(i);
++                    for (IndexType k = 0; k < kNumRegs; ++k)
++                        Simd::m256_add_dpbusd_epi32(accs[c][k], in, col[k]);
+                 }
+             }
+-            for (; j < count; ++j)
++            for (IndexType c = 0; j < count; ++j, ++c)
+             {
+-                const auto    i  = nnz[j];
+-                const __m256i in = _mm256_set1_epi32(input32[i]);
++                const auto    i   = nnz[j];
++                const __m256i in  = _mm256_set1_epi32(input32[i]);
+                 const auto    col = col_of(i);
+                 for (IndexType k = 0; k < kNumRegs; ++k)
+-                    Simd::m256_add_dpbusd_epi32(acc[k], in, col[k]);
++                    Simd::m256_add_dpbusd_epi32(accs[c][k], in, col[k]);
+             }
+             for (IndexType k = 0; k < kNumRegs; ++k)
+-                acc[k] = _mm256_add_epi32(_mm256_add_epi32(acc[k], acc1[k]), _mm256_add_epi32(acc2[k], acc3[k]));
++            {
++                acc[k] = accs[0][k];
++                for (IndexType c = 1; c < kChains; ++c) acc[k] = _mm256_add_epi32(acc[k], accs[c][k]);
++            }
+ 
+             __m256i* outptr = reinterpret_cast<__m256i*>(output);
+ 
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/eval/nnue/layers/affine_transform_sparse_input.h speed/source/eval/nnue/layers/affine_transform_sparse_input.h
+--- ABCDEhm2D/source/eval/nnue/layers/affine_transform_sparse_input.h	2026-12-02 20:24:47.858004288 +0900
++++ speed/source/eval/nnue/layers/affine_transform_sparse_input.h	2026-12-03 01:47:32.522657006 +0900
+@@ -6,6 +6,7 @@
+ #define CLASSIC_NNUE_LAYERS_AFFINE_TRANSFORM_SPARSE_INPUT_H_INCLUDED
+ 
+ #include "../../../config.h"
++#include "../../../binbo_cpu.h"
+ 
+ #if defined(EVAL_NNUE)
+ 
+@@ -226,6 +227,30 @@
+ 
+ #if defined(USE_SSSE3) || USE_NEON >= 8
+ 
++#if defined(USE_AVX2) && !defined(USE_AVX512) && defined(BINBO_DENSE)
++        if constexpr (kOutputDimensions == 8 && kPaddedInputDimensions % 16 == 0 && kPaddedInputDimensions == kInputDimensions)
++        {
++            if (BinboCpu::use_dense())
++            {
++                // binbo: dense variant (no non-zero search; faster on P-cores); zero chunks add exactly zero, int32 adds
++                // wrap: same bits as the sparse loop.
++                constexpr IndexType kNumChunks = kPaddedInputDimensions / kChunkSize;
++                __m256i a[4] = {*reinterpret_cast<const __m256i*>(biases_), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
++                const __m256i* w = reinterpret_cast<const __m256i*>(weights_);
++                for (IndexType i = 0; i < kNumChunks; i += 4)
++                {
++                    const __m256i v = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(input + i * kChunkSize)));
++                    Simd::m256_add_dpbusd_epi32(a[0], _mm256_shuffle_epi32(v, 0x00), w[i + 0]);
++                    Simd::m256_add_dpbusd_epi32(a[1], _mm256_shuffle_epi32(v, 0x55), w[i + 1]);
++                    Simd::m256_add_dpbusd_epi32(a[2], _mm256_shuffle_epi32(v, 0xAA), w[i + 2]);
++                    Simd::m256_add_dpbusd_epi32(a[3], _mm256_shuffle_epi32(v, 0xFF), w[i + 3]);
++                }
++                *reinterpret_cast<__m256i*>(output) = _mm256_add_epi32(_mm256_add_epi32(a[0], a[1]), _mm256_add_epi32(a[2], a[3]));
++                return output;
++            }
++        }
++#endif
++
+ #if defined(USE_AVX512)
+         if constexpr (kOutputDimensions % 16 == 0)
+         {
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/eval/nnue/nnue_feature_transformer.h speed/source/eval/nnue/nnue_feature_transformer.h
+--- ABCDEhm2D/source/eval/nnue/nnue_feature_transformer.h	2026-12-02 20:24:47.858004288 +0900
++++ speed/source/eval/nnue/nnue_feature_transformer.h	2026-12-02 23:42:59.898906148 +0900
+@@ -603,16 +603,43 @@
+ 			// HalfKA_hm2: so its mirroring is the same over the whole chain, and the other king is a feature like a piece)
+ 			const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
+ 			const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++			const auto bidx = binbo_idx(sq_k);
+ 			IndexType subs[2 * kMaxBack], adds[2 * kMaxBack];
+ 			int ns = 0, na = 0;
++#if defined(BINBO_COALESCE)
++			// binbo: a piece (same piece number) changed more than once in the chain contributes only its first old and
++			// last new feature: the intermediate add and subtract cancel exactly (int16, wrapping). Same sums.
++			int        pn_list[2 * kMaxBack];
++			BonaPiece  first_old[2 * kMaxBack], last_new[2 * kMaxBack];
++			int        m = 0;
+ 			for (int k = n - 1; k >= 0; --k) {
+ 				const auto& dp = chain[k]->dirtyPiece;
+ 				for (int i = 0; i < dp.dirty_num; ++i) {
+ 					if (kBinboHalfKP && dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;   // HalfKP: kings are not features
+-					subs[ns++] = binbo_index(sq_k, static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
+-					adds[na++] = binbo_index(sq_k, static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
++					const int pn = int(dp.pieceNo[i]);
++					const BonaPiece o = static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]);
++					const BonaPiece w = static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]);
++					int e = 0;
++					while (e < m && pn_list[e] != pn) ++e;
++					if (e == m) { pn_list[m] = pn; first_old[m] = o; ++m; }
++					last_new[e] = w;
+ 				}
+ 			}
++			for (int e = 0; e < m; ++e) {
++				if (first_old[e] == last_new[e]) continue;
++				subs[ns++] = bidx(first_old[e]);
++				adds[na++] = bidx(last_new[e]);
++			}
++#else
++			for (int k = n - 1; k >= 0; --k) {
++				const auto& dp = chain[k]->dirtyPiece;
++				for (int i = 0; i < dp.dirty_num; ++i) {
++					if (kBinboHalfKP && dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;   // HalfKP: kings are not features
++					subs[ns++] = bidx(static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
++					adds[na++] = bidx(static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
++				}
++			}
++#endif
+ 			apply_changes(accumulator.accumulation[perspective][0], anc.accumulation[perspective][0], subs, ns, adds, na);
+ 		}
+ 		accumulator.computed_accumulation = true;
+@@ -622,7 +649,38 @@
+ 
+ 	// binbo: dst = src - sum(w[subs]) + sum(w[adds]) in one pass over register tiles (int16, wraps: order-free).
+ 	// dst may equal src.
+-	void apply_changes(BiasType* dst, const BiasType* src, const IndexType* subs, int ns, const IndexType* adds, int na) const {
++#if defined(BINBO_DIRECT) && defined(VECTOR)
++	template <int N>
++	void apply_changes_fixed(BiasType* dst, const BiasType* src, const IndexType* subs, const IndexType* adds) const {
++		constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
++		constexpr IndexType kTile = kNumChunks % 8 == 0 ? 8 : kNumChunks % 4 == 0 ? 4 : kNumChunks % 2 == 0 ? 2 : 1;
++		const vec_t* sc[N];
++		const vec_t* ac[N];
++		for (int k = 0; k < N; ++k) {
++			sc[k] = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * subs[k]]);
++			ac[k] = reinterpret_cast<const vec_t*>(&weights_[kHalfDimensions * adds[k]]);
++		}
++		auto d = reinterpret_cast<vec_t*>(dst);
++		auto s = reinterpret_cast<const vec_t*>(src);
++		for (IndexType t0 = 0; t0 < kNumChunks; t0 += kTile) {
++			vec_t r[kTile];
++			for (IndexType j = 0; j < kTile; ++j) r[j] = s[t0 + j];
++			for (int k = 0; k < N; ++k)
++				for (IndexType j = 0; j < kTile; ++j) r[j] = vec_sub_16(r[j], sc[k][t0 + j]);
++			for (int k = 0; k < N; ++k)
++				for (IndexType j = 0; j < kTile; ++j) r[j] = vec_add_16(r[j], ac[k][t0 + j]);
++			for (IndexType j = 0; j < kTile; ++j) d[t0 + j] = r[j];
++		}
++	}
++#endif
++	void apply_changes(BiasType* dst, const BiasType* src, const IndexType* subs, int ns, const IndexType* adds, int na,
++	                   BiasType* dst2 = nullptr) const {
++#if defined(BINBO_DIRECT) && defined(VECTOR)
++		if (!dst2 && ns == na) {
++			if (ns == 1) { apply_changes_fixed<1>(dst, src, subs, adds); return; }
++			if (ns == 2) { apply_changes_fixed<2>(dst, src, subs, adds); return; }
++		}
++#endif
+ #if defined(VECTOR)
+ 		constexpr IndexType kNumChunks = kHalfDimensions / (sizeof(vec_t) / sizeof(BiasType));
+ 		// tile of 8 registers, or the largest of 4/2/1 that divides the width (review of D/E, middle)
+@@ -641,11 +699,14 @@
+ 				for (IndexType j = 0; j < kTile; ++j) r[j] = vec_add_16(r[j], column[j]);
+ 			}
+ 			for (IndexType j = 0; j < kTile; ++j) d[t0 + j] = r[j];
++			if (dst2)
++				for (IndexType j = 0; j < kTile; ++j) reinterpret_cast<vec_t*>(dst2)[t0 + j] = r[j];
+ 		}
+ #else
+ 		if (dst != src) std::memcpy(dst, src, kHalfDimensions * sizeof(BiasType));
+ 		for (int k = 0; k < ns; ++k) for (IndexType j = 0; j < kHalfDimensions; ++j) dst[j] -= weights_[kHalfDimensions * subs[k] + j];
+ 		for (int k = 0; k < na; ++k) for (IndexType j = 0; j < kHalfDimensions; ++j) dst[j] += weights_[kHalfDimensions * adds[k] + j];
++		if (dst2) std::memcpy(dst2, dst, kHalfDimensions * sizeof(BiasType));
+ #endif
+ 	}
+ 
+@@ -658,6 +719,11 @@
+ 	static constexpr bool kBinboHalfKAhm2 =
+ 		std::is_same_v<RawFeatures, Features::FeatureSet<Features::HalfKA_hm2<Features::Side::kFriend>>>;
+ 	static constexpr int kBinboPieces = kBinboHalfKP ? int(PIECE_NUMBER_KING) : int(PIECE_NUMBER_NB);
++	struct BinboIdx {
++		Square    sq_k;
++		IndexType operator()(BonaPiece p) const { return binbo_index(sq_k, p); }
++	};
++	static BinboIdx binbo_idx(Square sq_k) { return BinboIdx{sq_k}; }
+ 	static IndexType binbo_index(Square sq_k, BonaPiece p) {
+ 		if constexpr (kBinboHalfKP) {
+ 			return static_cast<IndexType>(fe_end) * static_cast<IndexType>(sq_k) + static_cast<IndexType>(p);
+@@ -690,6 +756,7 @@
+ 		}
+ 		const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
+ 		const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++		const auto bidx = binbo_idx(sq_k);
+ 		RefreshEntry& e = table[int(perspective) * int(SQ_NB) + int(sq_k)];
+ 		const std::uint32_t loads = binbo_param_loads.load(std::memory_order_relaxed);
+ #if defined(VECTOR)
+@@ -710,7 +777,7 @@
+ 		IndexType subs[kBinboPieces], adds[kBinboPieces];
+ 		int ns = 0, na = 0;
+ 		if (e.owner != this || e.loads != loads) {
+-			for (int i = 0; i < kBinboPieces; ++i) adds[na++] = binbo_index(sq_k, pieces[i]);
++			for (int i = 0; i < kBinboPieces; ++i) adds[na++] = bidx(pieces[i]);
+ 			apply_changes(e.acc, biases_, subs, 0, adds, na);
+ 			std::memcpy(e.pieces, pieces, sizeof(e.pieces));
+ 			e.owner = this;
+@@ -718,11 +785,14 @@
+ 		} else {
+ 			for (int i = 0; i < kBinboPieces; ++i)
+ 				if (e.pieces[i] != pieces[i]) {
+-					subs[ns++] = binbo_index(sq_k, e.pieces[i]);
+-					adds[na++] = binbo_index(sq_k, pieces[i]);
++					subs[ns++] = bidx(e.pieces[i]);
++					adds[na++] = bidx(pieces[i]);
+ 					e.pieces[i] = pieces[i];
+ 				}
+-			apply_changes(e.acc, e.acc, subs, ns, adds, na);
++			// binbo: one pass writes the updated entry and the output (was: update in place, then a memcpy)
++			apply_changes(e.acc, e.acc, subs, ns, adds, na, out);
++			(void)add; (void)sub;
++			return;
+ 		}
+ 		(void)add; (void)sub;
+ 		std::memcpy(out, e.acc, kHalfDimensions * sizeof(BiasType));
+@@ -730,6 +800,38 @@
+ 
+ 	// Calculate cumulative value using difference calculation
+ 	// 差分計算を用いて累積値を計算する
++#if defined(BINBO_DIRECT)
++	// binbo: the same sums as the feature set's AppendChangedIndices + apply_changes, without building the full active
++	// list for the side whose king moved (that side comes from the per-king-square cache) and with fixed-count kernels for
++	// the usual 1 or 2 changed pieces. The indices use the same rule as update_from_ancestor (binbo_index).
++	void update_accumulator(const Position& pos) const {
++		static_assert(kRefreshTriggers.size() == 1);
++		static_assert(kBinboHalfKP || kBinboHalfKAhm2);
++		const auto& prev_accumulator = pos.state()->previous->accumulator;
++		auto&       accumulator      = pos.state()->accumulator;
++		const auto& dp               = pos.state()->dirtyPiece;
++		for (Color perspective : {BLACK, WHITE}) {
++			if (dp.dirty_num > 0 && dp.pieceNo[0] == PIECE_NUMBER_KING + perspective) {
++				refresh_from_cache(pos, perspective, accumulator.accumulation[perspective][0]);
++				continue;
++			}
++			const BonaPiece* pieces = (perspective == BLACK) ? pos.eval_list()->piece_list_fb() : pos.eval_list()->piece_list_fw();
++			const Square sq_k = static_cast<Square>((pieces[PIECE_NUMBER_KING + perspective] - f_king) % SQ_NB);
++			const auto bidx = binbo_idx(sq_k);
++			IndexType subs[2], adds[2];
++			int n = 0;
++			for (int i = 0; i < dp.dirty_num; ++i) {
++				if (kBinboHalfKP && dp.pieceNo[i] >= PIECE_NUMBER_KING) continue;   // HalfKP: kings are not features
++				subs[n] = bidx(static_cast<BonaPiece>(dp.changed_piece[i].old_piece.from[perspective]));
++				adds[n] = bidx(static_cast<BonaPiece>(dp.changed_piece[i].new_piece.from[perspective]));
++				++n;
++			}
++			apply_changes(accumulator.accumulation[perspective][0], prev_accumulator.accumulation[perspective][0], subs, n, adds, n);
++		}
++		accumulator.computed_accumulation = true;
++		accumulator.computed_score = false;
++	}
++#else
+ 	void update_accumulator(const Position& pos) const {
+ 		const auto& prev_accumulator = pos.state()->previous->accumulator;  // binbo: reference, not a 2 KB copy
+ 		auto&      accumulator      = pos.state()->accumulator;
+@@ -740,9 +842,15 @@
+ 			static_assert(kRefreshTriggers.size() == 1);
+ 			for (Color perspective : {BLACK, WHITE}) {
+ 				// binbo: one pass over register tiles (same sums as the original copy + per-feature passes)
+-				const BiasType* src = reset[perspective] ? biases_ : prev_accumulator.accumulation[perspective][i];
++				if (reset[perspective]) {
++					// binbo: the king of this side moved; build it from the per-king-square cache (C) instead of from the
++					// biases over all features (same int16 sums, wrapping)
++					refresh_from_cache(pos, perspective, accumulator.accumulation[perspective][i]);
++					continue;
++				}
++				const BiasType* src = prev_accumulator.accumulation[perspective][i];
+ 				apply_changes(accumulator.accumulation[perspective][i], src,
+-				              removed_indices[perspective].begin(), reset[perspective] ? 0 : int(removed_indices[perspective].size()),
++				              removed_indices[perspective].begin(), int(removed_indices[perspective].size()),
+ 				              added_indices[perspective].begin(), int(added_indices[perspective].size()));
+ 			}
+ 		}
+@@ -752,6 +860,8 @@
+ 		accumulator.computed_score = false;
+ 	}
+ 
++#endif
++
+ 	// parameter type
+ 	// パラメータの型
+ 
+diff -ruN -x '*.o' -x '*.d' ABCDEhm2D/source/movepick.cpp speed/source/movepick.cpp
+--- ABCDEhm2D/source/movepick.cpp	2026-06-24 18:22:26.000000000 +0900
++++ speed/source/movepick.cpp	2026-12-03 01:47:32.522657006 +0900
+@@ -5,6 +5,8 @@
+ //#include <cassert>
+ #include <iterator>
+ #include <utility>
++#include <cstdint>
++#include <functional>
+ 
+ #include "bitboard.h"
+ #include "position.h"
+@@ -88,6 +90,122 @@
+ // 将棋だと指し手の数が多い(ことがある)ので、数が多いときは途中で打ち切ったほうがいいかも。
+ // 現状、全体時間の6.5～7.5%程度をこの関数で消費している。
+ // (長い時間思考させるとこの割合が増えてくる)
++#if defined(BINBO_SORT)
++// binbo: same result as the original partial_insertion_sort below, in two passes. The original's swaps
++// (*p = *++sortedEnd) only read and write positions past the sorted prefix, so doing them alone gives the same tail and
++// leaves the prefix as [begin, selected moves in scan order]; the original's insertion (strict <) is a stable descending
++// sort of that sequence, which is unique. Long prefixes are sorted by unique 64-bit keys (value, then scan order).
++void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
++	if (end - begin < 2) return;
++	ExtMove* sortedEnd = begin;
++	for (ExtMove* p = begin + 1; p < end; ++p)
++		if (p->value >= limit)
++		{
++			ExtMove tmp = *p;
++			*p          = *++sortedEnd;
++			*sortedEnd  = tmp;
++		}
++	const int n = int(sortedEnd - begin) + 1;
++	if (n <= BINBO_SORT)
++	{
++		for (ExtMove* p = begin + 1; p <= sortedEnd; ++p)
++		{
++			ExtMove tmp = *p, *q;
++			for (q = p; q != begin && *(q - 1) < tmp; --q)
++				*q = *(q - 1);
++			*q = tmp;
++		}
++		return;
++	}
++#if defined(BINBO_SORT_KEY32) && defined(USE_AVX2)
++	{
++		// unique keys value * 1024 + (1023 - i) (n <= 600 < 1024): stable descending order = descending key order, and the
++		// place of i is the number of strictly larger keys. Only when every |value| < 2^20 (no overflow); else below.
++		alignas(32) std::int32_t key[MAX_MOVES + 8];
++		alignas(32) std::int32_t rank[MAX_MOVES + 8];
++		bool fits = true;
++		for (int i = 0; i < n; ++i)
++		{
++			const int v = begin[i].value;
++			fits &= (v > -(1 << 20)) & (v < (1 << 20));
++			// unsigned arithmetic: defined even when v is out of range (then the key is not used)
++			key[i] = std::int32_t(std::uint32_t(v) * 1024u + std::uint32_t(1023 - i));
++		}
++		if (fits)
++		{
++			ExtMove copy[MAX_MOVES];
++			for (int i = 0; i < n; ++i) copy[i] = begin[i];
++			const int nb = (n + 7) >> 3;
++			for (int i = n; i < nb * 8; ++i) key[i] = INT32_MAX;  // padding lanes: their counts are never used
++			int b = 0;
++			for (; b < nb; ++b)
++			{
++				const __m256i ki = _mm256_load_si256(reinterpret_cast<const __m256i*>(key + 8 * b));
++				__m256i       c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
++				int           j  = 0;
++				for (; j + 2 <= n; j += 2)
++				{
++					c0 = _mm256_sub_epi32(c0, _mm256_cmpgt_epi32(_mm256_set1_epi32(key[j]), ki));
++					c1 = _mm256_sub_epi32(c1, _mm256_cmpgt_epi32(_mm256_set1_epi32(key[j + 1]), ki));
++				}
++				if (j < n)
++					c0 = _mm256_sub_epi32(c0, _mm256_cmpgt_epi32(_mm256_set1_epi32(key[j]), ki));
++				_mm256_store_si256(reinterpret_cast<__m256i*>(rank + 8 * b), _mm256_add_epi32(c0, c1));
++			}
++			for (int i = 0; i < n; ++i) begin[rank[i]] = copy[i];
++			return;
++		}
++	}
++#endif
++#if defined(BINBO_SORT_RANK) && defined(USE_AVX2)
++	{
++		// rank of i = #{j < i : v_j >= v_i} + #{j > i : v_j > v_i}: its place in the stable descending order
++		alignas(32) std::int32_t v[MAX_MOVES + 8];
++		ExtMove copy[MAX_MOVES];
++		for (int i = 0; i < n; ++i) { v[i] = begin[i].value; copy[i] = begin[i]; }
++		for (int i = n; i < ((n + 7) & ~7); ++i) v[i] = INT32_MIN;  // never > anything, and only after every i
++		const int nb = (n + 7) >> 3;
++		const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
++		for (int i = 0; i < n; ++i)
++		{
++			const __m256i vi = _mm256_set1_epi32(v[i]);
++			const int     bi = i >> 3;
++			int           r  = 0;
++			for (int b = 0; b < bi; ++b)
++			{
++				const __m256i vj = _mm256_load_si256(reinterpret_cast<const __m256i*>(v + 8 * b));
++				r += 8 - POPCNT32(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vi, vj))));
++			}
++			{
++				const __m256i vj = _mm256_load_si256(reinterpret_cast<const __m256i*>(v + 8 * bi));
++				const __m256i lt = _mm256_cmpgt_epi32(_mm256_set1_epi32(i & 7), lane);   // lanes j < i
++				const int     ge = 0xFF & ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vi, vj)));
++				const int     gt = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vj, vi)));
++				const int     m  = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
++				r += POPCNT32((ge & m) | (gt & ~m & 0xFF));
++			}
++			for (int b = bi + 1; b < nb; ++b)
++			{
++				const __m256i vj = _mm256_load_si256(reinterpret_cast<const __m256i*>(v + 8 * b));
++				r += POPCNT32(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vj, vi))));
++			}
++			begin[r] = copy[i];
++		}
++		return;
++	}
++#endif
++	ExtMove        copy[MAX_MOVES];
++	std::uint64_t  key[MAX_MOVES];
++	for (int i = 0; i < n; ++i)
++	{
++		copy[i] = begin[i];
++		key[i]  = (std::uint64_t(std::uint32_t(begin[i].value) ^ 0x80000000u) << 32) | std::uint32_t(0xFFFFFFFFu - unsigned(i));
++	}
++	std::sort(key, key + n, std::greater<std::uint64_t>());
++	for (int i = 0; i < n; ++i)
++		begin[i] = copy[0xFFFFFFFFu - std::uint32_t(key[i])];
++}
++#else
+ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
+ 
+ 	for (ExtMove *sortedEnd = begin, *p = begin + 1; p < end; ++p)
+@@ -103,6 +221,7 @@
+ 			*q = tmp;
+ 		}
+ }
++#endif
+ 
+ } // end of namespace
+ 
+@@ -310,6 +429,21 @@
+ #endif
+ 	}
+ 
++#if defined(BINBO_HOIST)
++    // binbo: the history rows used for every quiet move, read once (the stores to moves[] could alias the members, so the
++    // compiler reloaded them per move). Same values, same order of additions.
++    [[maybe_unused]] decltype(&(*mainHistory)[us])                 binbo_mh = nullptr;
++    [[maybe_unused]] decltype(&sharedHistory->pawn_entry(pos))     binbo_ph = nullptr;
++    [[maybe_unused]] const PieceToHistory* binbo_c[6] = {};
++    [[maybe_unused]] decltype(&(*lowPlyHistory)[0])                binbo_lp = nullptr;
++    if constexpr (Type == QUIETS || Type == QUIETS_ALL)
++    {
++        binbo_mh = &(*mainHistory)[us];
++        binbo_ph = &sharedHistory->pawn_entry(pos);
++        for (int k : {0, 1, 2, 3, 5}) binbo_c[k] = continuationHistory[k];
++        if (ply < LOW_PLY_HISTORY_SIZE) binbo_lp = &(*lowPlyHistory)[ply];
++    }
++#endif
+     ExtMove* it = cur;
+     for (auto move : ml)
+     {
+@@ -359,6 +493,16 @@
+ 			// →　指し手オーダリングは、quietな指し手の間での優劣を付けたいわけで、
+ 			//    駒を成るような指し手はどうせevaluate()で大きな値がつくからそっちを先に探索することになる。
+ 
++#if defined(BINBO_HOIST)
++			int v  =  2 * (*binbo_mh)[m.raw()];
++			v     +=  2 * (*binbo_ph)[pc][to];
++			v     +=      (*binbo_c[0])[pc][to];
++			v     +=      (*binbo_c[1])[pc][to];
++			v     +=      (*binbo_c[2])[pc][to];
++			v     +=      (*binbo_c[3])[pc][to];
++			v     +=      (*binbo_c[5])[pc][to];
++			m.value = v;
++#else
+ 			m.value  =  2 * (*mainHistory)[us][m.raw()];
+             m.value +=  2 * sharedHistory->pawn_entry(pos)[pc][to];
+ 			m.value +=      (*continuationHistory[0])[pc][to];
+@@ -366,6 +510,7 @@
+ 			m.value +=      (*continuationHistory[2])[pc][to];
+ 			m.value +=      (*continuationHistory[3])[pc][to];
+ 			m.value +=      (*continuationHistory[5])[pc][to];
++#endif
+ 
+ 			// bonus for checks
+ 			m.value += ((pos.check_squares(pt) & to) && pos.see_ge(m, -75)) * 16384;
+@@ -388,8 +533,13 @@
+ #endif
+ 
+ 			// lowPlyHistoryも加算
++#if defined(BINBO_HOIST)
++			if (binbo_lp)
++                m.value += 8 * (*binbo_lp)[m.raw()] / (1 + ply);
++#else
+ 			if (ply < LOW_PLY_HISTORY_SIZE)
+                 m.value += 8 * (*lowPlyHistory)[ply][m.raw()] / (1 + ply);
++#endif
+ 			
+ 		}
+ 		else // Type == EVASIONS || EVASIONS_ALL

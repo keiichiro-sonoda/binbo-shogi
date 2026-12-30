@@ -300,7 +300,7 @@ def main():
     env = dict(os.environ)
     if not prefix_gate(data):
         raise RuntimeError("64M prefix differs from 32M")
-    print(f"T129_PREFLIGHT_OK head={head} adopted={ADOPTED} anchors={std_frame.ANCHORS} prefix=identical", flush=True)
+    print(f"T129_PREFLIGHT_OK head={head} adopted={ADOPTED} anchors={std_frame.ANCHORS_TASK203} prefix=identical", flush=True)
     failures = []
 
     if not (work / "labels/meta.json").exists():
@@ -379,7 +379,7 @@ def main():
 
     out = logs / f"{TAG}_results.json"
     out.write_text(json.dumps({"task": 129, "git": {"head": head, "pushed": False}, "build": stats,
-                               "anchors": std_frame.ANCHORS,
+                               "anchors": std_frame.ANCHORS_TASK203,
                                "training": {k: hist.get(k) for k in ("best_epoch", "best_val_loss", "epochs")},
                                "adopted_best_val_loss": ad_hist.get("best_val_loss"),
                                "primary": primary, "confirm": confirm, "failures": failures, "verdict": verdict},

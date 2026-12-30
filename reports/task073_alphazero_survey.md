@@ -54,7 +54,7 @@
 ## Item 6 — ライセンス/大会(電竜戦)整合(結論でなく要確認事項の列挙)
 
 - 【事実】**dlshogi コード = GPL-3.0**(setup.py「GNU General Public License (GPL)」/ PyPI GPL)。[dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) → **コードは YaneuraOu 同様に借用可(GPL 派生物として公開前提)**。
-- 【事実】**dlshogi の学習済みモデル(`model-dr2_exhi.onnx` 等)= 私的使用のみ・封印**(`docs/USED_COMPONENTS.md` §3、著作権 山岡氏、禁止=追加学習/転用/直接対局/再配布)。
+- 【事実】**dlshogi の学習済みモデル(`model-dr2_exhi.onnx` 等)= 私的使用のみ・封印**(`docs/USED_COMPONENTS.md` §3、著作権 dlshogi の作者 TadaoYamaoka、禁止=追加学習/転用/直接対局/再配布)。
 - 【事実】**cppshogi ← Apery(GPL-3.0)**, **apery_rust も GPL-3.0**。[Apery](https://www.chessprogramming.org/Apery) [apery_rust](https://github.com/HiraokaTakuya/apery_rust)
 - 【事実】**電竜戦ルール**(`USED_COMPONENTS.md` §6): 大会期間中の他者ソフト取込禁止。**事前生成の自作教師 → 事前学習の自作 nn.bin** が合法ルート。
 - **要確認事項リスト(次 /plan で詰める)**:
